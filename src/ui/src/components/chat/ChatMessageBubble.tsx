@@ -9,7 +9,7 @@ import {
 } from "../../utils/attachmentDownload";
 import { detectFileReferences } from "../../utils/filePathLinks";
 import { ChatAuthFailureCallout } from "../auth/ChatAuthFailureCallout";
-import { cleanClaudeAuthError, isClaudeAuthError } from "../auth/claudeAuth";
+import { authFailureForMessage, cleanClaudeAuthError } from "../auth/claudeAuth";
 import styles from "./ChatPanel.module.css";
 import { HighlightedMessageMarkdown } from "./HighlightedMessageMarkdown";
 import { HighlightedPlainText } from "./HighlightedPlainText";
@@ -70,12 +70,17 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({
   onAttachmentContextMenu?: AttachmentContextMenuHandler;
 }) {
   const { t } = useTranslation("chat");
-  const isAuthFailureMessage = useMemo(
-    () =>
-      (msg.role === "Assistant" || msg.role === "System") &&
-      isClaudeAuthError(msg.content),
-    [msg.role, msg.content],
+  const authFailure = useMemo(
+    () => authFailureForMessage(msg),
+    [msg],
   );
+  const isAuthFailureMessage = authFailure !== null;
+  // An org-policy rejection needs its own explanation: the raw CLI text
+  // ("API Error: 403 …") doesn't tell the user to switch accounts.
+  const authFailureText =
+    authFailure?.kind === "oauth_org_not_allowed"
+      ? t("auth_org_not_allowed")
+      : msg.content;
   const plainTextNodes = useMemo(
     () =>
       shouldRenderAsMarkdown(msg.role)
@@ -137,7 +142,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({
           />
         )}
         {isAuthFailureMessage && isLatestAuthFailure && !isResolvedAuthFailure ? (
-          <ChatAuthFailureCallout error={msg.content} messageId={msg.id} />
+          <ChatAuthFailureCallout error={authFailureText} messageId={msg.id} />
         ) : isAuthFailureMessage ? (
           <div
             className={
@@ -154,7 +159,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({
                 {t("auth_resolved_message")}
               </>
             ) : (
-              cleanClaudeAuthError(msg.content)
+              cleanClaudeAuthError(authFailureText)
             )}
           </div>
         ) : shouldRenderAsMarkdown(msg.role) ? (

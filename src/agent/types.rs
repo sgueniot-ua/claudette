@@ -239,7 +239,15 @@ pub enum StreamEvent {
     Stream { event: InnerStreamEvent },
 
     #[serde(rename = "assistant")]
-    Assistant { message: AssistantMessage },
+    Assistant {
+        message: AssistantMessage,
+        /// Structured API error the CLI sets when the request failed
+        /// (`authentication_failed`, `oauth_org_not_allowed`, `rate_limit`,
+        /// …). Kept as a raw string so values added by newer CLIs survive;
+        /// consumers treat unknown values as "not an auth failure".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 
     #[serde(rename = "result")]
     Result {
@@ -733,7 +741,7 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello world"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 1);
                 match &message.content[0] {
                     ContentBlock::Text { text } => assert_eq!(text, "Hello world"),
@@ -745,11 +753,43 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_assistant_message_without_error_defaults_to_none() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"SSO token refresh failed was in the logs"}]}}"#;
+        match parse_stream_line(line).unwrap() {
+            StreamEvent::Assistant { error, .. } => assert_eq!(error, None),
+            _ => panic!("Expected Assistant event"),
+        }
+    }
+
+    #[test]
+    fn test_parse_assistant_message_with_structured_error() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Not logged in · Please run /login"}]},"error":"authentication_failed"}"#;
+        match parse_stream_line(line).unwrap() {
+            StreamEvent::Assistant { message, error } => {
+                assert_eq!(error.as_deref(), Some("authentication_failed"));
+                assert_eq!(message.content.len(), 1);
+            }
+            _ => panic!("Expected Assistant event"),
+        }
+    }
+
+    #[test]
+    fn test_parse_assistant_message_keeps_unknown_error_value() {
+        let line = r#"{"type":"assistant","message":{"content":[]},"error":"some_future_error"}"#;
+        match parse_stream_line(line).unwrap() {
+            StreamEvent::Assistant { error, .. } => {
+                assert_eq!(error.as_deref(), Some("some_future_error"));
+            }
+            _ => panic!("Expected Assistant event"),
+        }
+    }
+
+    #[test]
     fn test_parse_assistant_message_with_tool_use() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me check"},{"type":"tool_use","id":"tu_01","name":"Read"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 2);
                 match &message.content[0] {
                     ContentBlock::Text { text } => assert_eq!(text, "Let me check"),
@@ -862,7 +902,7 @@ mod tests {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"some_new_block"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 1);
                 assert!(matches!(message.content[0], ContentBlock::Unknown));
             }

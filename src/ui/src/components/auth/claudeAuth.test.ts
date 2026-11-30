@@ -55,7 +55,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 vi.mock("../../services/tauri", () => serviceMocks);
 
+import { makeChatMessage } from "../../utils/chatMessage";
 import {
+  authFailureForMessage,
   classifyAuthError,
   cleanClaudeAuthError,
   cleanCodexAuthError,
@@ -209,6 +211,83 @@ describe("classifyAuthError", () => {
   it("returns null for unrelated errors", () => {
     expect(classifyAuthError("Workspace not found")).toBeNull();
     expect(classifyAuthError("Network unreachable")).toBeNull();
+  });
+});
+
+describe("authFailureForMessage", () => {
+  const assistant = (content: string, apiError?: string | null) =>
+    makeChatMessage({
+      workspaceId: "ws",
+      sessionId: "s",
+      role: "Assistant",
+      content,
+      apiError,
+    });
+  const system = (content: string) =>
+    makeChatMessage({ workspaceId: "ws", sessionId: "s", role: "System", content });
+
+  it("ignores auth phrases in a normal assistant reply (no structured error)", () => {
+    const report =
+      "Here is the summary of the work.\n\n" +
+      "- Investigated the login flow: the logs showed `SSO token refresh failed` " +
+      "once, then the user ran /login and API Error: 401 disappeared.\n" +
+      "- Not logged in errors are handled by the callout.\n\nAll tests pass.";
+    expect(authFailureForMessage(assistant(report))).toBeNull();
+  });
+
+  it("flags an assistant message whose CLI error is authentication_failed", () => {
+    expect(
+      authFailureForMessage(
+        assistant("Not logged in · Please run /login", "authentication_failed"),
+      ),
+    ).toEqual({ provider: "claude", kind: "authentication_failed" });
+  });
+
+  it("flags oauth_org_not_allowed with its own kind", () => {
+    expect(
+      authFailureForMessage(assistant("API Error: 403", "oauth_org_not_allowed")),
+    ).toEqual({ provider: "claude", kind: "oauth_org_not_allowed" });
+  });
+
+  it("ignores non-recoverable or unknown CLI errors", () => {
+    for (const apiError of [
+      "rate_limit",
+      "billing_error",
+      "cloud_credential_error",
+      "verification_required",
+      "something_new",
+    ]) {
+      expect(
+        authFailureForMessage(assistant("API Error: 401", apiError)),
+      ).toBeNull();
+    }
+  });
+
+  it("keeps text detection for system messages", () => {
+    expect(
+      authFailureForMessage(system("Token refresh failed: HTTP 401")),
+    ).toEqual({ provider: "claude", kind: "authentication_failed" });
+    expect(
+      authFailureForMessage(
+        system(
+          "Codex authentication expired. Run /login (or `codex login` in a terminal), then send the message again.",
+        ),
+      ),
+    ).toEqual({ provider: "codex", kind: "authentication_failed" });
+    expect(authFailureForMessage(system("Environment setup complete."))).toBeNull();
+  });
+
+  it("never flags user messages", () => {
+    expect(
+      authFailureForMessage(
+        makeChatMessage({
+          workspaceId: "ws",
+          sessionId: "s",
+          role: "User",
+          content: "why do I get Token refresh failed?",
+        }),
+      ),
+    ).toBeNull();
   });
 });
 

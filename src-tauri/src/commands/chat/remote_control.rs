@@ -948,6 +948,7 @@ async fn ensure_remote_control_monitor(
                     cache_read_tokens: None,
                     cache_creation_tokens: None,
                     scheduled_task_id: None,
+                    api_error: None,
                 };
                 if let Ok(db) = Database::open(&db_path) {
                     let _ = db.insert_chat_message(&msg);
@@ -1033,11 +1034,12 @@ async fn ensure_remote_control_monitor(
                     cache_read_tokens: None,
                     cache_creation_tokens: None,
                     scheduled_task_id: None,
+                    api_error: None,
                 };
                 let _ = db.insert_chat_message(&msg);
             }
 
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
+            if let AgentEvent::Stream(StreamEvent::Assistant { message, error }) = &event {
                 let full_text = extract_assistant_text(message);
                 if let Some(t) = extract_event_thinking(message) {
                     pending_thinking = Some(match pending_thinking.take() {
@@ -1058,6 +1060,7 @@ async fn ensure_remote_control_monitor(
                         thinking: pending_thinking.take(),
                         usage: latest_usage.take(),
                         created_at: now_iso(),
+                        api_error: error.clone(),
                     });
                     let msg_id = msg.id.clone();
                     if db.insert_chat_message(&msg).is_ok() {
@@ -1384,6 +1387,7 @@ mod tests {
             cache_read_tokens: None,
             cache_creation_tokens: None,
             scheduled_task_id: None,
+            api_error: None,
         }
     }
 

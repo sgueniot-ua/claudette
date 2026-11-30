@@ -215,6 +215,7 @@
 
   "auth_resolved_label": "解決済み",
   "auth_resolved_message": "このチャットの Claude Code サインインが復元されました。",
+  "auth_org_not_allowed": "この組織では、このアカウントでの Claude Code の利用が許可されていません。組織が許可しているアカウントでサインインしてください。",
 
   "terminal_failed_to_start": "シェルの起動に失敗しました",
 

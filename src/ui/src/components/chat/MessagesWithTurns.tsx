@@ -38,7 +38,7 @@ import {
   groupToolActivitiesForDisplay,
   type ToolActivityDisplayGroup,
 } from "./toolActivityGroups";
-import { isClaudeAuthError } from "../auth/claudeAuth";
+import { authFailureForMessage } from "../auth/claudeAuth";
 import { monacoFileLinkTarget } from "./chatFileLinks";
 import { tryOpenAgentFileTab } from "../../utils/agentFiles";
 import { useWorkspaceFileIndex } from "./useWorkspaceFileIndex";
@@ -159,10 +159,7 @@ export const MessagesWithTurns = memo(function MessagesWithTurns({
   const lastAuthFailureMessageId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i];
-      if (
-        (msg.role === "Assistant" || msg.role === "System") &&
-        isClaudeAuthError(msg.content)
-      ) {
+      if (authFailureForMessage(msg)) {
         return msg.id;
       }
     }

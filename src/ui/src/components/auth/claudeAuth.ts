@@ -9,6 +9,7 @@ import {
   type ClaudeAuthStatus,
 } from "../../services/tauri";
 import { useAppStore } from "../../stores/useAppStore";
+import type { ChatMessage } from "../../types/chat";
 
 export type ClaudeAuthLoginState =
   | { status: "idle" }
@@ -87,6 +88,51 @@ export function isCodexAuthError(error: string): boolean {
  */
 export function isClaudeAuthError(error: string): boolean {
   return classifyAuthError(error) !== null;
+}
+
+/**
+ * Structured `error` values the Claude CLI attaches to an `assistant`
+ * stream event that a fresh sign-in can fix. Every other value
+ * (`rate_limit`, `billing_error`, `cloud_credential_error`, unknown
+ * future values, …) is not a sign-in problem.
+ */
+export type AuthFailureKind = "authentication_failed" | "oauth_org_not_allowed";
+
+const RECOVERABLE_API_ERRORS: ReadonlySet<string> = new Set<AuthFailureKind>([
+  "authentication_failed",
+  "oauth_org_not_allowed",
+]);
+
+export interface ChatAuthFailure {
+  provider: AuthErrorProvider;
+  kind: AuthFailureKind;
+}
+
+/**
+ * Decide whether a chat message should render the in-chat sign-in
+ * callout.
+ *
+ * - Assistant messages rely only on the CLI's structured `api_error`.
+ *   Their text is the model's own prose, which can quote auth phrases
+ *   ("token refresh failed", "/login") in a perfectly normal reply.
+ * - System messages are synthesized by Claudette (send failures, CLI
+ *   stderr, the Codex auth-expired sentinel), so the text classifier
+ *   stays authoritative there.
+ */
+export function authFailureForMessage(
+  msg: Pick<ChatMessage, "role" | "content" | "api_error">,
+): ChatAuthFailure | null {
+  if (msg.role === "Assistant") {
+    const apiError = msg.api_error;
+    return apiError && RECOVERABLE_API_ERRORS.has(apiError)
+      ? { provider: "claude", kind: apiError as AuthFailureKind }
+      : null;
+  }
+  if (msg.role === "System") {
+    const provider = classifyAuthError(msg.content);
+    return provider ? { provider, kind: "authentication_failed" } : null;
+  }
+  return null;
 }
 
 export function cleanClaudeAuthError(error: string): string {

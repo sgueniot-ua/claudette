@@ -66,7 +66,13 @@ export type StreamEvent =
       command_line?: string | null;
     }
   | { type: "stream_event"; event: InnerStreamEvent }
-  | { type: "assistant"; message: AssistantMessage }
+  | {
+      type: "assistant";
+      message: AssistantMessage;
+      /** Structured API error the Claude CLI attaches when the call failed
+       *  (`authentication_failed`, `rate_limit`, …). Absent on normal replies. */
+      error?: string | null;
+    }
   | {
       type: "control_response";
       response: {

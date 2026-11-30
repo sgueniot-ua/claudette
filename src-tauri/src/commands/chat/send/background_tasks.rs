@@ -1148,7 +1148,7 @@ pub(super) fn schedule_background_task_wake(
                 latest_usage = Some(u.clone());
             }
 
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
+            if let AgentEvent::Stream(StreamEvent::Assistant { message, error }) = &event {
                 let full_text = extract_assistant_text(message);
                 if let Some(t) = extract_event_thinking(message) {
                     pending_thinking = Some(match pending_thinking.take() {
@@ -1169,6 +1169,7 @@ pub(super) fn schedule_background_task_wake(
                         thinking: pending_thinking.take(),
                         usage: latest_usage.take(),
                         created_at: now_iso(),
+                        api_error: error.clone(),
                     });
                     let msg_id = msg.id.clone();
                     if db.insert_chat_message(&msg).is_ok() {

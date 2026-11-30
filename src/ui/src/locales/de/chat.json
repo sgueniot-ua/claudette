@@ -289,6 +289,7 @@
 
   "auth_resolved_label": "Behoben",
   "auth_resolved_message": "Claude-Code-Anmeldung für diesen Chat wurde wiederhergestellt.",
+  "auth_org_not_allowed": "Deine Organisation erlaubt Claude Code mit diesem Konto nicht. Melde dich mit einem von deiner Organisation zugelassenen Konto an.",
 
   "terminal_failed_to_start": "Shell konnte nicht gestartet werden",
 

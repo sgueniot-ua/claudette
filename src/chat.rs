@@ -191,6 +191,19 @@ pub struct BuildAssistantArgs<'a> {
     /// transport that hasn't wired token tracking yet.
     pub usage: Option<TokenUsage>,
     pub created_at: String,
+    /// Structured `error` from the CLI's `assistant` event, if any.
+    pub api_error: Option<String>,
+}
+
+/// True when the CLI's structured `assistant.error` is a failure a fresh
+/// sign-in can fix. Used instead of matching phrases in the reply text, which
+/// misfires on ordinary replies that quote "token refresh failed" or "/login".
+/// Unknown values (newer CLIs) are deliberately not treated as auth failures.
+pub fn is_recoverable_auth_api_error(api_error: Option<&str>) -> bool {
+    matches!(
+        api_error,
+        Some("authentication_failed" | "oauth_org_not_allowed")
+    )
 }
 
 /// Token fields to persist on an assistant message when the only available
@@ -237,6 +250,7 @@ pub fn build_assistant_chat_message(args: BuildAssistantArgs<'_>) -> ChatMessage
         thinking,
         usage,
         created_at,
+        api_error,
     } = args;
     ChatMessage {
         id: uuid::Uuid::new_v4().to_string(),
@@ -257,6 +271,7 @@ pub fn build_assistant_chat_message(args: BuildAssistantArgs<'_>) -> ChatMessage
             .as_ref()
             .and_then(|u| u.cache_creation_input_tokens.map(|n| n as i64)),
         scheduled_task_id: None,
+        api_error,
     }
 }
 
@@ -291,6 +306,7 @@ pub fn build_compaction_sentinel(
         cache_read_tokens: Some(meta.post_tokens as i64),
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     }
 }
 
@@ -837,7 +853,37 @@ mod tests {
             thinking: None,
             usage,
             created_at: "1234".into(),
+            api_error: None,
         }
+    }
+
+    #[test]
+    fn build_assistant_message_carries_structured_api_error() {
+        let mut a = args("Not logged in · Please run /login", None);
+        a.api_error = Some("authentication_failed".into());
+        let m = build_assistant_chat_message(a);
+        assert_eq!(m.api_error.as_deref(), Some("authentication_failed"));
+
+        let m = build_assistant_chat_message(args("hello", None));
+        assert_eq!(m.api_error, None);
+    }
+
+    #[test]
+    fn recoverable_auth_api_error_matches_only_sign_in_fixable_values() {
+        assert!(is_recoverable_auth_api_error(Some("authentication_failed")));
+        assert!(is_recoverable_auth_api_error(Some("oauth_org_not_allowed")));
+        for other in [
+            "rate_limit",
+            "billing_error",
+            "cloud_credential_error",
+            "verification_required",
+            "unknown",
+            "some_future_error",
+        ] {
+            assert!(!is_recoverable_auth_api_error(Some(other)), "{other}");
+        }
+        // No structured error = normal reply, whatever its text says.
+        assert!(!is_recoverable_auth_api_error(None));
     }
 
     #[test]

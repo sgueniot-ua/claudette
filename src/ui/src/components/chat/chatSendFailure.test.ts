@@ -44,6 +44,7 @@ describe("buildSendFailureSystemMessage", () => {
       output_tokens: null,
       cache_read_tokens: null,
       cache_creation_tokens: null,
+      api_error: null,
     });
   });
 });

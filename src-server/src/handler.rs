@@ -678,6 +678,7 @@ async fn handle_send_chat_message(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
     db.insert_chat_message(&user_msg)
         .map_err(|e| e.to_string())?;
@@ -1127,7 +1128,11 @@ pub fn spawn_turn_event_bridge(
             // Persist assistant messages. The CLI may fire multiple assistant
             // events per turn (thinking-only, then text). Accumulate thinking
             // and save only when text content arrives.
-            if let AgentEvent::Stream(StreamEvent::Assistant { ref message }) = event {
+            if let AgentEvent::Stream(StreamEvent::Assistant {
+                ref message,
+                ref error,
+            }) = event
+            {
                 let full_text = extract_assistant_text(message);
 
                 if let Some(t) = extract_event_thinking(message) {
@@ -1150,6 +1155,7 @@ pub fn spawn_turn_event_bridge(
                         thinking: pending_thinking.take(),
                         usage: latest_usage.take(),
                         created_at: now_iso(),
+                        api_error: error.clone(),
                     });
                     let msg_id = msg.id.clone();
                     if db.insert_chat_message(&msg).is_ok() {
@@ -1280,6 +1286,7 @@ async fn handle_stop_agent(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
     db.insert_chat_message(&msg).map_err(|e| e.to_string())?;
     Ok(json!(null))
@@ -1543,6 +1550,7 @@ async fn dispatch_queued_message(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
     db.insert_chat_message(&user_msg)
         .map_err(|e| e.to_string())?;

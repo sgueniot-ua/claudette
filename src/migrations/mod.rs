@@ -304,4 +304,9 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("20261030150003_agent_scheduled_task_runs.sql"),
         legacy_version: None,
     },
+    Migration {
+        id: "20261130083343_chat_message_api_error",
+        sql: include_str!("20261130083343_chat_message_api_error.sql"),
+        legacy_version: None,
+    },
 ];

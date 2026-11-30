@@ -18,6 +18,11 @@ export interface ChatMessage {
    *  it rather than the user typing it). `null`/absent for ordinary prompts;
    *  drives the "Scheduled" badge on the triggering user message. */
   scheduled_task_id?: string | null;
+  /** Structured API error the Claude CLI attached to this assistant message
+   *  (`authentication_failed`, `oauth_org_not_allowed`, `rate_limit`, …).
+   *  `null`/absent for normal replies and historical rows; drives the in-chat
+   *  sign-in callout for Assistant messages. */
+  api_error?: string | null;
 }
 
 export type SessionStatus = "Active" | "Archived";

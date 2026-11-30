@@ -83,5 +83,6 @@ pub(crate) fn make_chat_msg(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     }
 }
