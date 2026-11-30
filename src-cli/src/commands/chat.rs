@@ -13,6 +13,10 @@ use clap::Subcommand;
 
 use crate::{discovery, ipc, output};
 
+/// Permission levels the backend accepts (`send_chat_message`). Anything
+/// else silently falls back to `readonly` there, so the CLI rejects it.
+pub const PERMISSION_LEVELS: [&str; 3] = ["readonly", "standard", "full"];
+
 #[derive(Subcommand)]
 pub enum Action {
     /// List chat sessions for a workspace.
@@ -171,7 +175,7 @@ pub enum Action {
         no_disable_1m_context: bool,
         /// Override the permission level: `readonly`, `standard` or
         /// `full` (the GUI's permission levels).
-        #[arg(long, value_parser = ["readonly", "standard", "full"])]
+        #[arg(long, value_parser = PERMISSION_LEVELS)]
         permission: Option<String>,
     },
 }

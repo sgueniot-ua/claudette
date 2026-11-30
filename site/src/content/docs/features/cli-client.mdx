@@ -244,7 +244,7 @@ workspaces:
     permission: standard
 ```
 
-`prompt_file` paths are resolved relative to the manifest's directory. `validate` catches duplicate names, missing prompts, prompt-file paths that don't exist, and invalid workspace names.
+`prompt_file` paths are resolved relative to the manifest's directory. `validate` catches duplicate names, missing prompts, prompt-file paths that don't exist, invalid workspace names, and unknown `permission` levels (only `readonly`, `standard`, `full` are accepted).
 
 ## Scheduled routines
 

@@ -32,6 +32,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::commands::chat::PERMISSION_LEVELS;
 use crate::{discovery, ipc};
 
 /// Top-level manifest shape.
@@ -90,14 +91,20 @@ pub fn load(path: &Path) -> Result<Manifest, Box<dyn Error>> {
 
 /// Validate a manifest without executing it. Surfaces as much as we
 /// can catch statically: name conflicts, missing prompt source,
-/// prompt files that don't exist on disk.
+/// prompt files that don't exist on disk, unknown permission levels.
 pub fn validate(manifest: &Manifest, manifest_path: &Path) -> Result<(), Box<dyn Error>> {
     if manifest.workspaces.is_empty() {
         return Err("manifest declares no workspaces".into());
     }
 
+    check_permission("defaults", manifest.defaults.permission.as_deref())?;
+
     let mut seen = HashSet::new();
     for spec in &manifest.workspaces {
+        check_permission(
+            &format!("workspace '{}'", spec.name),
+            spec.permission.as_deref(),
+        )?;
         if !claudette::workspace_alloc::is_valid_workspace_name(&spec.name) {
             return Err(format!(
                 "workspace name '{}' is invalid (must be non-empty ASCII alphanumeric + hyphens, with no leading/trailing hyphen)",
@@ -138,6 +145,17 @@ pub fn validate(manifest: &Manifest, manifest_path: &Path) -> Result<(), Box<dyn
         }
     }
     Ok(())
+}
+
+fn check_permission(owner: &str, permission: Option<&str>) -> Result<(), Box<dyn Error>> {
+    match permission {
+        Some(level) if !PERMISSION_LEVELS.contains(&level) => Err(format!(
+            "{owner}: invalid permission '{level}' (expected one of: {})",
+            PERMISSION_LEVELS.join(", ")
+        )
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 /// Run a manifest end-to-end: resolve the repo, create each workspace
@@ -304,4 +322,58 @@ fn manifest_relative(manifest_path: &Path, path: &str) -> std::path::PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(default_permission: Option<&str>, permission: Option<&str>) -> Manifest {
+        Manifest {
+            repository: "repo".into(),
+            defaults: WorkspaceDefaults {
+                permission: default_permission.map(Into::into),
+                ..Default::default()
+            },
+            workspaces: vec![WorkspaceSpec {
+                name: "ws-1".into(),
+                prompt: Some("hi".into()),
+                prompt_file: None,
+                model: None,
+                plan: None,
+                permission: permission.map(Into::into),
+            }],
+        }
+    }
+
+    #[test]
+    fn validate_accepts_backend_permission_levels() {
+        let path = Path::new("manifest.yaml");
+        for level in ["readonly", "standard", "full"] {
+            validate(&manifest(Some(level), Some(level)), path).unwrap();
+        }
+        validate(&manifest(None, None), path).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_unknown_workspace_permission() {
+        let err = validate(&manifest(None, Some("acceptEdits")), Path::new("m.yaml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ws-1") && err.contains("acceptEdits"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_unknown_default_permission() {
+        let err = validate(
+            &manifest(Some("bypassPermissions"), None),
+            Path::new("m.yaml"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("defaults") && err.contains("bypassPermissions"),
+            "{err}"
+        );
+    }
 }
