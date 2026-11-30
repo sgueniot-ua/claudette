@@ -169,9 +169,9 @@ pub enum Action {
             hide = true
         )]
         no_disable_1m_context: bool,
-        /// Override the permission level (`default`, `acceptEdits`,
-        /// `bypassPermissions`).
-        #[arg(long)]
+        /// Override the permission level: `readonly`, `standard` or
+        /// `full` (the GUI's permission levels).
+        #[arg(long, value_parser = ["readonly", "standard", "full"])]
         permission: Option<String>,
     },
 }
@@ -512,7 +512,42 @@ pub(crate) fn resolve_prompt(arg: &str) -> Result<String, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use std::io::Write;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    fn parse_send_permission(level: &str) -> Result<Option<String>, clap::Error> {
+        let cli = TestCli::try_parse_from(["chat", "send", "s1", "hi", "--permission", level])?;
+        match cli.action {
+            Action::Send { permission, .. } => Ok(permission),
+            _ => unreachable!("parsed a send command"),
+        }
+    }
+
+    #[test]
+    fn send_permission_accepts_backend_levels() {
+        for level in ["readonly", "standard", "full"] {
+            assert_eq!(
+                parse_send_permission(level).unwrap().as_deref(),
+                Some(level)
+            );
+        }
+    }
+
+    #[test]
+    fn send_permission_rejects_unknown_levels() {
+        // These were documented by mistake; the backend silently fell back
+        // to readonly for them.
+        for level in ["default", "acceptEdits", "bypassPermissions"] {
+            let err = parse_send_permission(level).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
 
     #[test]
     fn build_show_params_threads_limit_and_cursor() {

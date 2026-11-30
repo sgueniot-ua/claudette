@@ -102,7 +102,7 @@ Per-turn agent settings (each boolean is tri-state — pass `--flag` to force on
 | `--chrome` / `--no-chrome` | Chrome browser mode |
 | `--effort <level>` | `low` / `medium` / `high` / `xhigh` / `max` |
 | `--disable-1m-context` / `--no-disable-1m-context` | Suppress / re-enable the Max-plan 1M context auto-upgrade |
-| `--permission <level>` | `default` / `acceptEdits` / `bypassPermissions` |
+| `--permission <level>` | `readonly` / `standard` / `full` |
 
 ### Inspect and orchestrate chat sessions
 
