@@ -127,6 +127,7 @@ pub async fn stop_agent(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
     db.insert_chat_message(&msg).map_err(|e| e.to_string())?;
 

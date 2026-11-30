@@ -217,6 +217,7 @@
 
   "auth_resolved_label": "Resuelto",
   "auth_resolved_message": "El inicio de sesión de Claude Code se restauró para este chat.",
+  "auth_org_not_allowed": "Tu organización no permite el acceso a Claude Code con esta cuenta. Inicia sesión con una cuenta autorizada por tu organización.",
 
   "terminal_failed_to_start": "Error al iniciar el shell",
 

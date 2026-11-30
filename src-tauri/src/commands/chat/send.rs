@@ -19,7 +19,7 @@ use claudette::chat::{
     BuildAssistantArgs, CheckpointArgs, RequestedFlags, SessionFlags,
     assistant_usage_fields_from_result, build_assistant_chat_message, build_compaction_sentinel,
     build_permission_response, create_turn_checkpoint, extract_assistant_text,
-    extract_event_thinking, persistent_session_flags_drifted,
+    extract_event_thinking, is_recoverable_auth_api_error, persistent_session_flags_drifted,
 };
 use claudette::db::Database;
 use claudette::env::WorkspaceEnv;
@@ -327,14 +327,6 @@ fn auth_failure_message_from_stderr(stderr_lines: &[String]) -> Option<String> {
         .or(Some(output))
 }
 
-fn auth_failure_message_from_assistant_text(text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() || !crate::commands::auth::looks_like_auth_failure(text) {
-        return None;
-    }
-    Some(text.to_string())
-}
-
 fn post_agent_auth_failure_message(
     app: &AppHandle,
     db_path: &std::path::Path,
@@ -360,6 +352,7 @@ fn post_agent_auth_failure_message(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
 
     match Database::open(db_path).and_then(|db| db.insert_chat_message(&message)) {
@@ -834,6 +827,7 @@ fn prepare_user_send(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id,
+        api_error: None,
     };
 
     let mut att_models: Vec<claudette::model::Attachment> = Vec::new();
@@ -1898,6 +1892,7 @@ pub async fn send_chat_message(
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
                 scheduled_task_id: None,
+                api_error: None,
             };
             if let Err(err) = db.insert_chat_message(&warning) {
                 // Logging-only: a missing warning shouldn't block the turn.
@@ -2870,6 +2865,7 @@ pub async fn send_chat_message(
                     cache_read_tokens: None,
                     cache_creation_tokens: None,
                     scheduled_task_id: None,
+                    api_error: None,
                 };
                 let _ = db.insert_chat_message(&msg);
             }
@@ -3342,9 +3338,15 @@ pub async fn send_chat_message(
             // The CLI may fire multiple assistant events per turn: one with
             // thinking blocks only, then one with text. We accumulate thinking
             // and only save when we have text content to attach it to.
-            if let AgentEvent::Stream(StreamEvent::Assistant { ref message }) = event {
+            if let AgentEvent::Stream(StreamEvent::Assistant {
+                ref message,
+                ref error,
+            }) = event
+            {
                 let full_text = extract_assistant_text(message);
-                if auth_failure_message_from_assistant_text(&full_text).is_some() {
+                // Trust the CLI's structured error, not the reply text: a normal
+                // answer may quote "token refresh failed" or "/login".
+                if is_recoverable_auth_api_error(error.as_deref()) {
                     assistant_auth_failure_seen = true;
                 }
 
@@ -3370,6 +3372,7 @@ pub async fn send_chat_message(
                         thinking: pending_thinking.take(),
                         usage: latest_usage.take(),
                         created_at: now_iso(),
+                        api_error: error.clone(),
                     });
                     let msg_id = msg.id.clone();
                     if db.insert_chat_message(&msg).is_ok() {
@@ -3439,9 +3442,8 @@ pub async fn send_chat_message(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlRequestSessionRoute, auth_failure_message_from_assistant_text,
-        auth_failure_message_from_stderr, env_provider_drifted_parts, has_env_trust_warning,
-        queue_control_prompt, remote_control_requested_or_active,
+        ControlRequestSessionRoute, auth_failure_message_from_stderr, env_provider_drifted_parts,
+        has_env_trust_warning, queue_control_prompt, remote_control_requested_or_active,
         remote_control_requested_or_active_for_turn,
         remote_control_should_defer_drift_teardown_for_turn,
         remote_control_should_restore_for_turn, remote_control_title, resolve_spawn_session_id,
@@ -3470,6 +3472,7 @@ mod tests {
             cache_read_tokens: None,
             cache_creation_tokens: None,
             scheduled_task_id: None,
+            api_error: None,
         }
     }
 
@@ -3703,20 +3706,6 @@ mod tests {
         ];
 
         assert_eq!(auth_failure_message_from_stderr(&lines), None);
-    }
-
-    #[test]
-    fn auth_failure_message_detects_assistant_text() {
-        assert_eq!(
-            auth_failure_message_from_assistant_text(" Not logged in · Please run /login ")
-                .as_deref(),
-            Some("Not logged in · Please run /login")
-        );
-    }
-
-    #[test]
-    fn auth_failure_message_ignores_normal_assistant_text() {
-        assert_eq!(auth_failure_message_from_assistant_text("pong"), None);
     }
 
     #[test]

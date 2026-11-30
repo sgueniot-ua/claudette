@@ -215,6 +215,7 @@
 
   "auth_resolved_label": "已解决",
   "auth_resolved_message": "此聊天的 Claude Code 登录已恢复。",
+  "auth_org_not_allowed": "你的组织不允许此账号使用 Claude Code。请使用组织授权的账号登录。",
 
   "terminal_failed_to_start": "启动 shell 失败",
 

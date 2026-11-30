@@ -1116,6 +1116,7 @@ export function useAgentStream() {
                     useAppStore.getState().streamingThinking[sessionId] ||
                     thinking ||
                     null,
+                  apiError: streamEvent.error ?? null,
                 }),
               );
               // streamingThinking is NOT cleared here — StreamingThinkingBlock

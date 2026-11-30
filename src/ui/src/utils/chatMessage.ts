@@ -18,6 +18,9 @@ export interface MakeChatMessageInput {
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
   cacheCreationTokens?: number | null;
+  /** Structured API error the CLI attached to an assistant event
+   *  (`authentication_failed`, `rate_limit`, …). `null` when absent. */
+  apiError?: string | null;
 }
 
 /** Build a client-side `ChatMessage` with every usage field defaulted to
@@ -38,5 +41,6 @@ export function makeChatMessage(input: MakeChatMessageInput): ChatMessage {
     output_tokens: input.outputTokens ?? null,
     cache_read_tokens: input.cacheReadTokens ?? null,
     cache_creation_tokens: input.cacheCreationTokens ?? null,
+    api_error: input.apiError ?? null,
   };
 }

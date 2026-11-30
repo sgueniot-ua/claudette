@@ -75,6 +75,16 @@ function message(
   };
 }
 
+/** Assistant message carrying the CLI's structured API error, as persisted
+ *  when a turn fails (e.g. `authentication_failed`). */
+function failedAssistant(
+  id: string,
+  content: string,
+  apiError = "authentication_failed",
+): ChatMessage {
+  return { ...message(id, "Assistant", content), api_error: apiError };
+}
+
 function activity(toolName: string): ToolActivity {
   return {
     toolUseId: `${toolName}-1`,
@@ -235,11 +245,7 @@ describe("MessagesWithTurns edit summaries", () => {
   it("renders auth failures as an inline sign-in panel", async () => {
     const messages = [
       message("user-1", "User", "ping"),
-      message(
-        "assistant-1",
-        "Assistant",
-        "Failed to authenticate. API Error: 401 Invalid authentication credentials",
-      ),
+      failedAssistant("assistant-1", "Failed to authenticate. API Error: 401 Invalid authentication credentials"),
     ];
 
     const container = await render(
@@ -644,7 +650,7 @@ describe("MessagesWithTurns edit summaries", () => {
   it("renders Claude CLI slash-login failures as a sign-in callout", async () => {
     const messages = [
       message("user-1", "User", "ping"),
-      message("assistant-1", "Assistant", "Not logged in · Please run /login"),
+      failedAssistant("assistant-1", "Not logged in · Please run /login"),
     ];
 
     const container = await render(
@@ -666,17 +672,9 @@ describe("MessagesWithTurns edit summaries", () => {
   it("shows only the latest repeated auth failure as the sign-in callout", async () => {
     const messages = [
       message("user-1", "User", "Explore this project"),
-      message(
-        "assistant-1",
-        "Assistant",
-        "Failed to authenticate. API Error: 401 Invalid authentication credentials",
-      ),
+      failedAssistant("assistant-1", "Failed to authenticate. API Error: 401 Invalid authentication credentials"),
       message("user-2", "User", "ping"),
-      message(
-        "assistant-2",
-        "Assistant",
-        "Failed to authenticate. API Error: 401 Invalid authentication credentials",
-      ),
+      failedAssistant("assistant-2", "Failed to authenticate. API Error: 401 Invalid authentication credentials"),
     ];
 
     const container = await render(
@@ -708,11 +706,7 @@ describe("MessagesWithTurns edit summaries", () => {
     });
     const messages = [
       message("user-1", "User", "ping"),
-      message(
-        "assistant-1",
-        "Assistant",
-        "Failed to authenticate. API Error: 401 Invalid authentication credentials",
-      ),
+      failedAssistant("assistant-1", "Failed to authenticate. API Error: 401 Invalid authentication credentials"),
     ];
 
     const container = await render(
@@ -739,6 +733,59 @@ describe("MessagesWithTurns edit summaries", () => {
         (el) => el.textContent?.trim() === "Claude Code sign-in",
       ),
     ).toBe(false);
+  });
+
+  it("does not show the sign-in callout for a normal reply quoting auth phrases", async () => {
+    const messages = [
+      message("user-1", "User", "Summarize the work"),
+      message(
+        "assistant-1",
+        "Assistant",
+        "Done. The logs showed `SSO token refresh failed` once; after /login the API Error: 401 went away.",
+      ),
+    ];
+
+    const container = await render(
+      <MessagesWithTurns
+        messages={messages}
+        workspaceId={WORKSPACE_ID}
+        sessionId={SESSION_ID}
+        isRunning={false}
+        searchQuery=""
+        toolDisplayMode="grouped"
+      />,
+    );
+
+    expect(container.textContent).not.toContain("Claude Code sign-in");
+    expect(container.textContent).toContain("SSO token refresh failed");
+  });
+
+  it("explains an organization rejection instead of showing the raw CLI text", async () => {
+    const messages = [
+      message("user-1", "User", "ping"),
+      failedAssistant(
+        "assistant-1",
+        "API Error: 403 organization not allowed",
+        "oauth_org_not_allowed",
+      ),
+    ];
+
+    const container = await render(
+      <MessagesWithTurns
+        messages={messages}
+        workspaceId={WORKSPACE_ID}
+        sessionId={SESSION_ID}
+        isRunning={false}
+        searchQuery=""
+        toolDisplayMode="grouped"
+      />,
+    );
+
+    expect(container.textContent).toContain("Claude Code sign-in");
+    expect(container.textContent).toContain(
+      "Your organization doesn't allow Claude Code access with this account.",
+    );
+    expect(container.textContent).not.toContain("organization not allowed");
   });
 
   it("still shows files parsed from this turn's own edit activity", async () => {

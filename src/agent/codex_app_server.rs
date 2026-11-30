@@ -2447,6 +2447,7 @@ fn flush_text_buffer(buffer: &mut CodexTurnOutput) -> Option<AgentEvent> {
         message: AssistantMessage {
             content: vec![ContentBlock::Text { text }],
         },
+        error: None,
     }))
 }
 
@@ -2465,6 +2466,7 @@ fn flush_thinking_buffer(buffer: &mut CodexTurnOutput) -> Option<AgentEvent> {
         message: AssistantMessage {
             content: vec![ContentBlock::Thinking { thinking }],
         },
+        error: None,
     }))
 }
 
@@ -2964,6 +2966,7 @@ fn map_codex_plan_item_to_agent_events(item: &Value) -> Vec<AgentEvent> {
                     text: plan_text.clone(),
                 }],
             },
+            error: None,
         }),
         AgentEvent::Stream(StreamEvent::ControlRequest {
             request_id: format!("synthetic-codex-plan-{tool_use_id}"),
@@ -4986,7 +4989,7 @@ mod tests {
         });
 
         assert_eq!(events.len(), 2);
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) = &events[0] else {
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) = &events[0] else {
             panic!("expected assistant plan message");
         };
         let [ContentBlock::Text { text }] = message.content.as_slice() else {
@@ -5325,7 +5328,7 @@ mod tests {
         // Neither item ever sent `item/completed`, so the turn-end
         // safety drain fires: one Assistant event per kind in
         // thinking-then-text order, each carrying a single ContentBlock.
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("thinking assistant event")
         else {
             panic!("expected synthesized thinking assistant event");
@@ -5334,7 +5337,7 @@ mod tests {
             &message.content[..],
             [ContentBlock::Thinking { thinking }] if thinking == "thinking"
         ));
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("text assistant event")
         else {
             panic!("expected synthesized text assistant event");
@@ -5403,7 +5406,7 @@ mod tests {
         // item-id change flushes message-1 as its own Assistant event
         // BEFORE the second delta event lands, so chronological order
         // is: [delta-1, assistant(message-1), delta-2, assistant(message-2)]
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("first assistant event")
         else {
             panic!("expected per-item assistant flush after item-id change");
@@ -5413,7 +5416,7 @@ mod tests {
             [ContentBlock::Text { text }] if text == "first sentence."
         ));
         let _second_delta = rx.recv().await.expect("second text delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("second assistant event")
         else {
             panic!("expected turn-end flush of message-2");
@@ -5478,7 +5481,7 @@ mod tests {
         }
 
         let _delta = rx.recv().await.expect("text delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("assistant flush on item/completed")
         else {
             panic!("expected per-item assistant flush on item/completed");
@@ -5546,7 +5549,7 @@ mod tests {
         }
 
         let _first_delta = rx.recv().await.expect("first thinking delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("first thinking flush")
         else {
             panic!("expected per-item thinking flush after first item/completed");
@@ -5556,7 +5559,7 @@ mod tests {
             [ContentBlock::Thinking { thinking }] if thinking == "thinking about A"
         ));
         let _second_delta = rx.recv().await.expect("second thinking delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("second thinking flush")
         else {
             panic!("expected per-item thinking flush after second item/completed");
@@ -5671,7 +5674,7 @@ mod tests {
         let mut assistants = Vec::new();
         while assistants.len() < 4 {
             match rx.recv().await.expect("assistant event") {
-                AgentEvent::Stream(StreamEvent::Assistant { message }) => {
+                AgentEvent::Stream(StreamEvent::Assistant { message, .. }) => {
                     assistants.push(message);
                 }
                 _ => continue,

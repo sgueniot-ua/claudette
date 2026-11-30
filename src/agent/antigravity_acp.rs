@@ -233,6 +233,7 @@ impl AcpTurnState {
         } else {
             vec![AgentEvent::Stream(StreamEvent::Assistant {
                 message: AssistantMessage { content: blocks },
+                error: None,
             })]
         }
     }

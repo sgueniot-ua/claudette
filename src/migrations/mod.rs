@@ -314,4 +314,9 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("20261124135722_team_agent_tabs.sql"),
         legacy_version: None,
     },
+    Migration {
+        id: "20261130083343_chat_message_api_error",
+        sql: include_str!("20261130083343_chat_message_api_error.sql"),
+        legacy_version: None,
+    },
 ];

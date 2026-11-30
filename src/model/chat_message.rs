@@ -73,4 +73,10 @@ pub struct ChatMessage {
     /// the triggering user message; not a foreign key (the task may be deleted
     /// while its history remains).
     pub scheduled_task_id: Option<String>,
+    /// Structured API error the Claude CLI attached to the `assistant` stream
+    /// event this message came from (`authentication_failed`,
+    /// `oauth_org_not_allowed`, `rate_limit`, …). `None` for normal replies,
+    /// non-assistant rows and historical rows. Drives the in-chat sign-in
+    /// callout instead of matching phrases in the reply text.
+    pub api_error: Option<String>,
 }

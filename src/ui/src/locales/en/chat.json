@@ -291,6 +291,7 @@
 
   "auth_resolved_label": "Resolved",
   "auth_resolved_message": "Claude Code sign-in was restored for this chat.",
+  "auth_org_not_allowed": "Your organization doesn't allow Claude Code access with this account. Sign in with an account your organization authorizes.",
 
   "terminal_failed_to_start": "Failed to start shell",
 

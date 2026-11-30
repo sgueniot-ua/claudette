@@ -42,8 +42,8 @@ impl Database {
             "INSERT INTO chat_messages (
                 id, workspace_id, chat_session_id, role, content, cost_usd, duration_ms, thinking,
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                scheduled_task_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                scheduled_task_id, api_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 msg.id,
                 msg.workspace_id,
@@ -58,6 +58,7 @@ impl Database {
                 msg.cache_read_tokens,
                 msg.cache_creation_tokens,
                 msg.scheduled_task_id,
+                msg.api_error,
             ],
         )?;
         Ok(())
@@ -151,12 +152,13 @@ impl Database {
             cache_read_tokens: row.get(11)?,
             cache_creation_tokens: row.get(12)?,
             scheduled_task_id: row.get(13)?,
+            api_error: row.get(14)?,
         })
     }
 
     pub(super) const CHAT_MESSAGE_COLS: &str = "id, workspace_id, chat_session_id, role, content, cost_usd, \
          duration_ms, created_at, thinking, input_tokens, output_tokens, cache_read_tokens, \
-         cache_creation_tokens, scheduled_task_id";
+         cache_creation_tokens, scheduled_task_id, api_error";
 
     /// Predicate that filters out legacy empty assistant rows (assistant role,
     /// empty content, no thinking text). The frontend used to drop these in
@@ -898,6 +900,30 @@ mod tests {
     use super::*;
     use crate::db::test_support::*;
     use crate::model::{AgentConclusion, ChatRole};
+
+    #[test]
+    fn chat_message_api_error_round_trips() {
+        let db = setup_db_with_workspace();
+        let mut failed = make_chat_msg(&db, "m1", "w1", ChatRole::Assistant, "Not logged in");
+        failed.api_error = Some("authentication_failed".into());
+        db.insert_chat_message(&failed).unwrap();
+        db.insert_chat_message(&make_chat_msg(
+            &db,
+            "m2",
+            "w1",
+            ChatRole::Assistant,
+            "SSO token refresh failed was in the logs",
+        ))
+        .unwrap();
+
+        let msgs = db.list_chat_messages("w1").unwrap();
+        let by_id = |id: &str| msgs.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            by_id("m1").api_error.as_deref(),
+            Some("authentication_failed")
+        );
+        assert_eq!(by_id("m2").api_error, None);
+    }
 
     fn make_attachment(id: &str, message_id: &str, filename: &str) -> Attachment {
         Attachment {

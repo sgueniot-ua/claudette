@@ -573,6 +573,7 @@ async fn dispatch_prompt_to_session_inner(
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
                 scheduled_task_id,
+                api_error: None,
             };
             let _ = app.emit("chat-message", &user_msg);
         }
@@ -618,6 +619,7 @@ fn post_creation_note(
         cache_read_tokens: None,
         cache_creation_tokens: None,
         scheduled_task_id: None,
+        api_error: None,
     };
     match Database::open(db_path).and_then(|db| db.insert_chat_message(&message)) {
         Ok(()) => {
