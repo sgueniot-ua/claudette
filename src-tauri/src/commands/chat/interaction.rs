@@ -184,10 +184,15 @@ async fn submit_mcp_answer(
     Ok(())
 }
 
+/// `exit_plan_to_bypass`: the session runs at the "full" permission level.
+/// Approving a Claude `ExitPlanMode` then also asks the CLI to switch its own
+/// permission mode to `bypassPermissions`, so it stops sending `can_use_tool`
+/// for every tool until the next turn respawns it with the right flags.
 fn build_attention_response(
     pending: &PendingPermission,
     approved: bool,
     reason: Option<String>,
+    exit_plan_to_bypass: bool,
 ) -> Result<serde_json::Value, String> {
     if is_codex_approval_tool_name(&pending.tool_name) {
         return build_codex_approval_response_payload(
@@ -198,10 +203,18 @@ fn build_attention_response(
     }
 
     if approved {
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "behavior": "allow",
             "updatedInput": pending.original_input,
-        }))
+        });
+        if exit_plan_to_bypass && pending.tool_name == "ExitPlanMode" {
+            response["updatedPermissions"] = serde_json::json!([{
+                "type": "setMode",
+                "mode": "bypassPermissions",
+                "destination": "session",
+            }]);
+        }
+        Ok(response)
     } else {
         let feedback = reason.unwrap_or_else(|| "Plan denied. Please revise the approach.".into());
         let message = format!(
@@ -264,7 +277,7 @@ async fn submit_approval_response(
 
     // Same validate-before-remove pattern as submit_agent_answer — see that
     // function for the rationale.
-    let (pending, ps) = {
+    let (pending, ps, exit_plan_to_bypass) = {
         let mut agents = state.agents.write().await;
         let session = agents.get_mut(&session_id).ok_or("Session not found")?;
         match session.pending_permissions.get(&tool_use_id) {
@@ -288,6 +301,8 @@ async fn submit_approval_response(
             .remove(&tool_use_id)
             .expect("checked above");
         session.reset_attention();
+        let exit_plan_to_bypass =
+            claudette::permissions::is_bypass_tools(&session.session_allowed_tools);
         let ps = if is_synthetic_codex_plan_approval(&pending) {
             None
         } else {
@@ -298,14 +313,14 @@ async fn submit_approval_response(
                     .ok_or("Agent session is not active")?,
             )
         };
-        (pending, ps)
+        (pending, ps, exit_plan_to_bypass)
     };
 
     if is_synthetic_codex_plan_approval(&pending) {
         return Ok(());
     }
 
-    let response = build_attention_response(&pending, approved, reason)?;
+    let response = build_attention_response(&pending, approved, reason, exit_plan_to_bypass)?;
     ps.expect("non-synthetic approvals require a persistent session")
         .send_control_response(&pending.request_id, response)
         .await
@@ -377,7 +392,7 @@ pub(crate) async fn deny_drained_permissions(
     reason: &str,
 ) {
     for pending in drained {
-        let deny = build_attention_response(&pending, false, Some(reason.to_string()))
+        let deny = build_attention_response(&pending, false, Some(reason.to_string()), false)
             .unwrap_or_else(|_| {
                 serde_json::json!({
                     "behavior": "deny",
@@ -393,5 +408,73 @@ pub(crate) async fn deny_drained_permissions(
                 "failed to deny pending tool on cleanup"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(tool_name: &str, input: serde_json::Value) -> PendingPermission {
+        PendingPermission {
+            request_id: "req-1".into(),
+            tool_name: tool_name.into(),
+            original_input: input,
+        }
+    }
+
+    fn set_mode_bypass() -> serde_json::Value {
+        serde_json::json!([{
+            "type": "setMode",
+            "mode": "bypassPermissions",
+            "destination": "session",
+        }])
+    }
+
+    #[test]
+    fn approving_exit_plan_mode_in_full_level_switches_cli_to_bypass() {
+        let p = pending("ExitPlanMode", serde_json::json!({"plan": "do it"}));
+        let response = build_attention_response(&p, true, None, true).unwrap();
+        assert_eq!(response["behavior"], "allow");
+        assert_eq!(
+            response["updatedInput"],
+            serde_json::json!({"plan": "do it"})
+        );
+        assert_eq!(response["updatedPermissions"], set_mode_bypass());
+    }
+
+    #[test]
+    fn approving_exit_plan_mode_below_full_level_keeps_plain_allow() {
+        let p = pending("ExitPlanMode", serde_json::json!({"plan": "do it"}));
+        let response = build_attention_response(&p, true, None, false).unwrap();
+        assert_eq!(
+            response,
+            serde_json::json!({"behavior": "allow", "updatedInput": {"plan": "do it"}})
+        );
+    }
+
+    #[test]
+    fn denying_exit_plan_mode_in_full_level_never_sets_mode() {
+        let p = pending("ExitPlanMode", serde_json::json!({"plan": "do it"}));
+        let response = build_attention_response(&p, false, Some("no".into()), true).unwrap();
+        assert_eq!(response["behavior"], "deny");
+        assert!(response.get("updatedPermissions").is_none());
+    }
+
+    #[test]
+    fn approving_codex_approval_in_full_level_never_sets_mode() {
+        let tool = "CodexCommandApproval";
+        assert!(
+            is_codex_approval_tool_name(tool),
+            "fixture must be a Codex approval tool name"
+        );
+        let input = serde_json::json!({"codexMethod": "item/commandExecution/requestApproval"});
+        let p = pending(tool, input.clone());
+        let response = build_attention_response(&p, true, None, true).unwrap();
+        assert!(response.get("updatedPermissions").is_none());
+        assert_eq!(
+            response,
+            build_codex_approval_response_payload(tool, &input, true).unwrap()
+        );
     }
 }
