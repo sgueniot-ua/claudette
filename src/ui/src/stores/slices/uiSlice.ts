@@ -31,6 +31,8 @@ export interface UiSlice {
   terminalHeight: number;
   composerHeight: number;
   rightSidebarTabByWorkspace: Record<string, "files" | "changes" | "tasks">;
+  /** Sub-agent run the Tasks tab should scroll to and highlight, per session. UI-only. */
+  focusedSubagentBySession: Record<string, string | null>;
   sidebarGroupBy: "status" | "repo";
   sidebarRepoFilter: string; // repo ID or "all"
   sidebarShowArchived: boolean;
@@ -44,6 +46,8 @@ export interface UiSlice {
   toggleSidebar: () => void;
   toggleRightSidebar: () => void;
   setRightSidebarTabForWorkspace: (workspaceId: string, tab: "files" | "changes" | "tasks") => void;
+  revealSubagentInTasks: (workspaceId: string, sessionId: string, runId: string) => void;
+  clearSubagentFocus: (runId: string) => void;
   setSidebarWidth: (w: number) => void;
   setRightSidebarWidth: (w: number) => void;
   setTerminalHeight: (h: number) => void;
@@ -186,6 +190,7 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
   terminalHeight: 300,
   composerHeight: 52,
   rightSidebarTabByWorkspace: {},
+  focusedSubagentBySession: {},
   sidebarGroupBy: "repo",
   sidebarRepoFilter: "all",
   sidebarShowArchived: false,
@@ -201,6 +206,21 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
     set((s) => ({
       rightSidebarTabByWorkspace: { ...s.rightSidebarTabByWorkspace, [workspaceId]: tab },
     })),
+  revealSubagentInTasks: (workspaceId, sessionId, runId) =>
+    set((s) => ({
+      rightSidebarVisible: true,
+      rightSidebarTabByWorkspace: { ...s.rightSidebarTabByWorkspace, [workspaceId]: "tasks" },
+      focusedSubagentBySession: { ...s.focusedSubagentBySession, [sessionId]: runId },
+    })),
+  clearSubagentFocus: (runId) =>
+    set((s) => {
+      const focused = Object.fromEntries(
+        Object.entries(s.focusedSubagentBySession).filter(([, id]) => id !== runId),
+      );
+      return Object.keys(focused).length === Object.keys(s.focusedSubagentBySession).length
+        ? s
+        : { focusedSubagentBySession: focused };
+    }),
   setSidebarWidth: (w) => set({ sidebarWidth: w }),
   setRightSidebarWidth: (w) => set({ rightSidebarWidth: w }),
   setTerminalHeight: (h) => set({ terminalHeight: h }),

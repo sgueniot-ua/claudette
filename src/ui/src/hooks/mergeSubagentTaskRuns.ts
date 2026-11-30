@@ -4,6 +4,8 @@ import type { SubagentTaskRun, TaskRun, TaskTrackerWithHistory } from "./useTask
 export interface AgentDetails {
   status: string;
   nativeId?: string;
+  /** `subagent_type` from the launching Agent call ("Explore", "Plan", …). */
+  subagentType?: string;
   summary?: string;
   report?: string;
   reportKind?: string;
@@ -63,6 +65,7 @@ export function mergeSubagentTaskRuns(
         status, nativeId: row.run_id, summary: row.summary ?? previous?.agent?.summary,
         report: row.report_summary ?? undefined, reportKind: row.report_kind ?? undefined,
         linkedSessionId: row.linked_session_id ?? undefined,
+        subagentType: previous?.agent?.subagentType,
         updatedAt: row.updated_at, parentLabel: parent?.assignment ?? row.parent_run_id ?? undefined,
       },
     };

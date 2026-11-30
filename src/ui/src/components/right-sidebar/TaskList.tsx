@@ -1,4 +1,4 @@
-import { memo, useRef, useState, type RefObject } from "react";
+import { memo, useEffect, useRef, useState, type RefObject } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type {
@@ -9,6 +9,7 @@ import type {
 } from "../../hooks/useTaskTracker";
 import type { WorkspaceTaskHistoryResult } from "../../hooks/useWorkspaceTaskHistory";
 import { useActiveTaskScroll } from "../../hooks/useActiveTaskScroll";
+import { useAppStore } from "../../stores/useAppStore";
 import { SubagentDetails, SubagentStatus } from "./SubagentDetails";
 import { BoundedScrollPane } from "../shared/BoundedScrollPane";
 import styles from "./TaskList.module.css";
@@ -128,11 +129,35 @@ function TaskRows({
   );
 }
 
+const SUBAGENT_HIGHLIGHT_MS = 1600;
+
 function SubagentSection({ run }: { run: SubagentTaskRun }) {
   const { t } = useTranslation();
+  const sectionRef = useRef<HTMLElement>(null);
+  const [highlighted, setHighlighted] = useState(false);
+  const focused = useAppStore((state) =>
+    Object.values(state.focusedSubagentBySession).includes(run.id));
+
+  // A reveal request from the composer's agent list: bring this section into
+  // view, flash it, then consume the request so a later re-mount stays quiet.
+  useEffect(() => {
+    if (!focused) return;
+    sectionRef.current?.scrollIntoView({ block: "nearest" });
+    setHighlighted(true);
+    useAppStore.getState().clearSubagentFocus(run.id);
+  }, [focused, run.id]);
+
+  useEffect(() => {
+    if (!highlighted) return;
+    const timer = setTimeout(() => setHighlighted(false), SUBAGENT_HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
+  }, [highlighted]);
+
   return (
     <section
-      className={styles.section}
+      ref={sectionRef}
+      data-subagent-id={run.id}
+      className={highlighted ? `${styles.section} ${styles.sectionHighlighted}` : styles.section}
       aria-label={t("tasks_subagent_aria", { label: run.label })}
     >
       <div className={styles.sectionHeader}>

@@ -64,6 +64,16 @@
   margin-bottom: 10px;
 }
 
+.sectionHighlighted {
+  border-radius: 4px;
+  animation: subagentHighlight 1.6s ease-out;
+}
+
+@keyframes subagentHighlight {
+  from { background: var(--hover-bg); box-shadow: 0 0 0 2px var(--hover-bg); }
+  to { background: transparent; box-shadow: 0 0 0 2px transparent; }
+}
+
 .sectionHeader {
   display: flex;
   align-items: center;

@@ -29,6 +29,8 @@ A delegated agent appears in **Tasks** even when its assignment needs no checkli
 
 An agent can report a milestone, a blocker, or a result through Claudette. A reported result and the provider's completion state appear separately. Reopening the chat or reconnecting to a shared desktop reloads the saved run details. A standalone server records the Claude lifecycle events it receives. Claudette’s MCP reporting tool and the Codex and Antigravity harnesses are available on desktop hosts.
 
+The agent summary above the composer shows the total ("5 agents") and, while any agent is live, how many are running ("5 agents · 2 running") plus how many need approval. Selecting it opens the **Tasks** tab. Hover it, or focus it with the keyboard, to list the running agents with their label, agent type (such as `Explore`) when known, and status. Select a row to open **Tasks**, scroll to that agent's section and highlight it briefly. The list is hidden when nothing is running.
+
 When Codex workers ask questions or request approval, each request has its own card in the parent chat. You can answer them in any order, including after the parent turn ends.
 
 ![Tasks showing two active agents and the result of a completed test run](../../../assets/screenshots/subagent-runs.png)

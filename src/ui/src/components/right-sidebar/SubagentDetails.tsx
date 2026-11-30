@@ -12,9 +12,13 @@ const statusKeys: Record<string, SidebarKey> = {
   disconnected: "agent_disconnected",
 };
 
+export function subagentStatusKey(status: string): SidebarKey {
+  return statusKeys[status] ?? "agent_unknown";
+}
+
 export function SubagentStatus({ status }: { status: string }) {
   const { t } = useTranslation("sidebar");
-  return <span className={styles.agentStatus} data-status={status}>{t(statusKeys[status] ?? "agent_unknown")}</span>;
+  return <span className={styles.agentStatus} data-status={status}>{t(subagentStatusKey(status))}</span>;
 }
 
 function LinkedSessionButton({ sessionId }: { sessionId: string }) {

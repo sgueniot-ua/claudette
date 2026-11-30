@@ -114,4 +114,20 @@ describe("subagent snapshots", () => {
     expect(state.history[0].tasks[0].description).toBe("Check imports");
     expect(state.history[0].agent?.status).toBe("failed");
   });
+
+  it("keeps the launching call's subagent type when a durable row joins the activity", () => {
+    const launch = {
+      toolName: "Agent", toolUseId: "launch", collapsed: true, resultText: "", summary: "",
+      inputJson: JSON.stringify({ description: "Scan", subagent_type: "Explore" }),
+      agentTaskId: "child-1", agentStatus: "running",
+    };
+    const unjoined = deriveTaskState([{ id: "turn", activities: [launch] }], [], []);
+    expect(unjoined.subagents[0].agent?.subagentType).toBe("Explore");
+    const joined = deriveTaskState(
+      [{ id: "turn", activities: [launch] }], [],
+      [row({ harness: "claude", run_id: "child-1", tool_use_id: "launch", status: "running" })],
+    );
+    expect(joined.subagents).toHaveLength(1);
+    expect(joined.subagents[0].agent?.subagentType).toBe("Explore");
+  });
 });

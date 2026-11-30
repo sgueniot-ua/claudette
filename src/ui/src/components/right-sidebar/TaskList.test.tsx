@@ -432,3 +432,40 @@ describe("TaskList", () => {
     expect(jumpToCurrentPill(container)).toBeNull();
   });
 });
+
+describe("TaskList reveal of a focused sub-agent", () => {
+  function withAgents(): WorkspaceTaskHistoryResult {
+    const agent = (id: string) => ({
+      id, label: `Agent ${id}`, status: "running", tasks: [], completedCount: 0, totalCount: 0,
+      agent: { status: "running" },
+    });
+    return { ...historyWith([]), subagents: [agent("a"), agent("b")] };
+  }
+
+  beforeEach(() => {
+    useAppStore.setState({ focusedSubagentBySession: {} });
+  });
+
+  it("scrolls to and highlights the focused section, then consumes the focus", async () => {
+    const { container } = await renderTaskList(withAgents());
+    scrollIntoView.mockClear();
+    const target = container.querySelector<HTMLElement>("[data-subagent-id='b']")!;
+    const scrolled: Element[] = [];
+    scrollIntoView.mockImplementation(function (this: Element) { scrolled.push(this); });
+
+    await act(async () => {
+      useAppStore.getState().revealSubagentInTasks("w1", "s1", "b");
+    });
+
+    expect(scrolled).toEqual([target]);
+    expect(target.className).toContain("sectionHighlighted");
+    expect(container.querySelector("[data-subagent-id='a']")!.className).not.toContain("sectionHighlighted");
+    expect(useAppStore.getState().focusedSubagentBySession).toEqual({});
+  });
+
+  it("does not scroll when no focus is requested", async () => {
+    const { container } = await renderTaskList(withAgents());
+    expect(container.querySelector("[data-subagent-id='a']")).not.toBeNull();
+    expect(container.querySelector("[class*='sectionHighlighted']")).toBeNull();
+  });
+});

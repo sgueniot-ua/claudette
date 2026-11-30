@@ -87,3 +87,37 @@ describe("uiSlice.toggleRepoCollapsed", () => {
     expect("repo-a" in useAppStore.getState().repoCollapsed).toBe(false);
   });
 });
+
+describe("uiSlice.revealSubagentInTasks", () => {
+  beforeEach(() => {
+    useAppStore.setState({
+      rightSidebarVisible: false,
+      rightSidebarTabByWorkspace: { w1: "files" },
+      focusedSubagentBySession: {},
+    });
+  });
+
+  it("opens the Tasks tab, shows the sidebar and records the focused run", () => {
+    useAppStore.getState().revealSubagentInTasks("w1", "s1", "run-1");
+
+    const state = useAppStore.getState();
+    expect(state.rightSidebarVisible).toBe(true);
+    expect(state.rightSidebarTabByWorkspace.w1).toBe("tasks");
+    expect(state.focusedSubagentBySession).toEqual({ s1: "run-1" });
+  });
+
+  it("keeps an already visible sidebar visible", () => {
+    useAppStore.setState({ rightSidebarVisible: true });
+    useAppStore.getState().revealSubagentInTasks("w1", "s1", "run-1");
+    expect(useAppStore.getState().rightSidebarVisible).toBe(true);
+  });
+
+  it("clears the focus for a run, and is a no-op for an unknown run", () => {
+    useAppStore.getState().revealSubagentInTasks("w1", "s1", "run-1");
+    useAppStore.getState().clearSubagentFocus("other");
+    expect(useAppStore.getState().focusedSubagentBySession).toEqual({ s1: "run-1" });
+
+    useAppStore.getState().clearSubagentFocus("run-1");
+    expect(useAppStore.getState().focusedSubagentBySession).toEqual({});
+  });
+});

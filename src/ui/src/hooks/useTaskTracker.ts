@@ -3,6 +3,7 @@ import { EMPTY_RUNS, subagentSessionKey, type SubagentRun } from "../types/subag
 import { isLiveSubagentStatus, mergeSubagentTaskRuns, type AgentDetails } from "./mergeSubagentTaskRuns";
 import { useMemo } from "react";
 import { useAppStore } from "../stores/useAppStore";
+import { agentSubagentType } from "../components/chat/agentActivityDisplay";
 import type { ToolActivity, CompletedTurn } from "../stores/useAppStore";
 
 export type TaskStatus =
@@ -894,7 +895,10 @@ function deriveTaskStateFromEntries(
     const entry = latestAgentByToolUseId.get(toolUseId)!;
     const run = deriveSubagentRunFromActivity(entry.act, nextSyntheticId);
     const status = run.status?.toLowerCase() ?? (entry.act.agentResultText ? "completed" : entry.turnId ? "unknown" : "delegated");
-    run.agent = { status, nativeId: entry.act.agentTaskId ?? undefined, summary: entry.act.agentResultText ?? undefined };
+    run.agent = {
+      status, nativeId: entry.act.agentTaskId ?? undefined, summary: entry.act.agentResultText ?? undefined,
+      subagentType: agentSubagentType(entry.act) ?? undefined,
+    };
     run.status = status;
     // Normalize the agent status before deciding live-vs-archived.
     // Upstream emits both `"running"` and `"Running"` depending on the
