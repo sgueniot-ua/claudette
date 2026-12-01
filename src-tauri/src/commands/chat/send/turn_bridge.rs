@@ -36,6 +36,11 @@ pub(crate) async fn run_turn_bridge(
         team_agent_tabs_enabled,
         mut remote_control_reenable_after_result,
     } = ctx;
+    // Held until this function returns, whatever the exit path: the
+    // unsolicited-turn listener waits for it before claiming the next turn.
+    let _in_flight = app
+        .state::<AppState>()
+        .enter_turn_bridge(&chat_session_id_for_stream);
     let mut got_init = false;
     // MCP monitoring: map tool_use_id → tool_name for MCP error detection.
     let mut mcp_tool_names: std::collections::HashMap<String, String> =

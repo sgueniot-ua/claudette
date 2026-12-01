@@ -654,6 +654,22 @@ pub struct AppState {
     /// (`ask_user` / `request_review`), keyed by `tool_use_id`. See
     /// [`McpPendingReply`].
     pub mcp_pending_replies: RwLock<HashMap<String, McpPendingReply>>,
+    /// Number of turn bridges (`run_turn_bridge`) still running per chat
+    /// session. A bridge clears `active_pid` at its turn's `result` but keeps
+    /// running (checkpoint, notification, the frontend `result`) a while
+    /// longer; a CLI-started turn is claimed only once this drops to zero, so
+    /// the previous turn's tail cannot flip it idle. See
+    /// [`Self::enter_turn_bridge`].
+    turn_bridges_in_flight: Mutex<HashMap<String, tokio::sync::watch::Sender<usize>>>,
+}
+
+/// Marks one turn bridge of a chat session as running until dropped.
+pub struct TurnBridgeGuard(tokio::sync::watch::Sender<usize>);
+
+impl Drop for TurnBridgeGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 impl AppState {
@@ -712,6 +728,7 @@ impl AppState {
             workspace_creates_in_flight: Mutex::new(HashSet::new()),
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             mcp_pending_replies: RwLock::new(HashMap::new()),
+            turn_bridges_in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -794,6 +811,36 @@ impl AppState {
     /// Remove and return the reply sender for `tool_use_id`, if present.
     pub async fn take_mcp_reply(&self, tool_use_id: &str) -> Option<McpPendingReply> {
         self.mcp_pending_replies.write().await.remove(tool_use_id)
+    }
+
+    fn turn_bridge_counter(&self, chat_session_id: &str) -> tokio::sync::watch::Sender<usize> {
+        self.turn_bridges_in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(chat_session_id.to_string())
+            .or_insert_with(|| tokio::sync::watch::Sender::new(0))
+            .clone()
+    }
+
+    /// Count a turn bridge of `chat_session_id` as running until the returned
+    /// guard drops (on every exit path of the bridge).
+    pub fn enter_turn_bridge(&self, chat_session_id: &str) -> TurnBridgeGuard {
+        let counter = self.turn_bridge_counter(chat_session_id);
+        counter.send_modify(|count| *count += 1);
+        TurnBridgeGuard(counter)
+    }
+
+    /// Wait until no turn bridge of `chat_session_id` runs. Returns `false`
+    /// if `timeout` elapsed first.
+    pub async fn wait_for_turn_bridges_idle(
+        &self,
+        chat_session_id: &str,
+        timeout: Duration,
+    ) -> bool {
+        let mut rx = self.turn_bridge_counter(chat_session_id).subscribe();
+        tokio::time::timeout(timeout, rx.wait_for(|count| *count == 0))
+            .await
+            .is_ok_and(|res| res.is_ok())
     }
 
     /// Drop every pending MCP reply sender belonging to a session. Dropping the
@@ -924,6 +971,8 @@ mod tests {
 mod create_slot_tests {
     use super::AppState;
     use claudette::plugin_runtime::PluginRegistry;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// Build a throwaway `AppState`. The temp dir is returned so the caller
     /// keeps it alive — `AppState::new` opens a SQLite DB under it during
@@ -977,6 +1026,45 @@ mod create_slot_tests {
         // The bridge handler awaiting `rx` receives it, and the entry is gone.
         assert_eq!(rx.await.unwrap()["verdict"], "approve");
         assert!(!state.is_mcp_pending("tu1").await);
+    }
+
+    #[tokio::test]
+    async fn turn_bridge_wait_returns_at_once_without_bridges() {
+        let (state, _dir) = test_state();
+        assert!(
+            state
+                .wait_for_turn_bridges_idle("sess", Duration::from_millis(50))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_bridge_wait_blocks_until_the_last_guard_drops() {
+        let (state, _dir) = test_state();
+        let state = Arc::new(state);
+        let first = state.enter_turn_bridge("sess");
+        let second = state.enter_turn_bridge("sess");
+        let other = state.enter_turn_bridge("other");
+        // Only this session's bridges count; `other` never blocks the wait.
+        assert!(
+            !state
+                .wait_for_turn_bridges_idle("sess", Duration::from_millis(50))
+                .await
+        );
+        let waiter = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                state
+                    .wait_for_turn_bridges_idle("sess", Duration::from_secs(5))
+                    .await
+            })
+        };
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "one bridge is still in flight");
+        drop(second);
+        assert!(waiter.await.unwrap());
+        drop(other);
     }
 
     #[tokio::test]

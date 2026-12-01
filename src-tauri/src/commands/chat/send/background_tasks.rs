@@ -1250,14 +1250,16 @@ pub(super) fn schedule_background_task_wake(
         // and `background_wake_active` forever, rejecting every later wake.
         let (turn_rx, wedged) =
             with_inactivity_timeout(handle.event_rx, WAKE_TURN_INACTIVITY_LIMIT);
-        if let Some(ctx) = turn_bridge_ctx(
+        let bridge_ctx = turn_bridge_ctx(
             &app,
             &db_path,
             &workspace_id,
             &chat_session_id,
             handle.pid,
             anchor_id,
-        ) {
+        );
+        let bridge_ran = bridge_ctx.is_some();
+        if let Some(ctx) = bridge_ctx {
             run_turn_bridge(ctx, turn_rx).await;
         }
         let wake_turn_wedged = wedged.load(std::sync::atomic::Ordering::SeqCst);
@@ -1269,11 +1271,14 @@ pub(super) fn schedule_background_task_wake(
             );
         }
 
+        // The bridge cleared `active_pid` at the turn's `result` (or when its
+        // stream closed without one); clearing it again here could flip a
+        // CLI-started turn claimed since then to idle.
         let should_retry = {
             let mut agents = app_state.agents.write().await;
             if let Some(session) = agents.get_mut(&chat_session_id) {
                 session.background_wake_active = false;
-                if session.active_pid == Some(ps.pid()) {
+                if !bridge_ran && session.active_pid == Some(ps.pid()) {
                     session.active_pid = None;
                 }
                 !session.running_background_tasks.is_empty() && session.persistent_session.is_some()

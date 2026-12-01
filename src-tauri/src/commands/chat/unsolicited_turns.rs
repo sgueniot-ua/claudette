@@ -32,10 +32,10 @@ use super::send::{
 /// `{"kind":"resumed"}` when no top-level task explains the turn.
 pub(crate) const TASK_NOTIFICATION_PREFIX: &str = "TASK_NOTIFICATION:";
 
-/// Upper bound on how long a claim waits for the previous turn's consumer to
-/// release `active_pid` (it clears it asynchronously after `result`).
-const PREVIOUS_TURN_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
-const PREVIOUS_TURN_RELEASE_POLL: Duration = Duration::from_millis(50);
+/// Safety net on how long a claim waits for the previous turn's bridge to
+/// return. It normally takes well under a second after `result` (checkpoint,
+/// metrics, notification); this only bounds a bridge stuck on a hung stream.
+const PREVIOUS_TURN_RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,22 +279,22 @@ async fn claimable(app: &AppHandle, chat_session_id: &str, pid: u32) -> bool {
         .is_some_and(|session| can_claim(session, pid))
 }
 
-/// The previous turn's consumer clears `active_pid` asynchronously after its
-/// `result`; claiming before that would let it flip this turn to idle.
+/// The previous turn's bridge keeps running after its `result` (it clears
+/// `active_pid`, then checkpoints, notifies and forwards the `result` the
+/// frontend goes Idle on). Claiming before it returns would let that tail
+/// flip this turn to idle, so wait until every bridge of the session is done.
 async fn wait_for_previous_turn_release(app: &AppHandle, chat_session_id: &str, pid: u32) {
-    let deadline = tokio::time::Instant::now() + PREVIOUS_TURN_RELEASE_TIMEOUT;
-    loop {
-        let busy = {
-            let app_state = app.state::<AppState>();
-            let agents = app_state.agents.read().await;
-            agents
-                .get(chat_session_id)
-                .is_some_and(|session| session.active_pid == Some(pid))
-        };
-        if !busy || tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(PREVIOUS_TURN_RELEASE_POLL).await;
+    let released = app
+        .state::<AppState>()
+        .wait_for_turn_bridges_idle(chat_session_id, PREVIOUS_TURN_RELEASE_TIMEOUT)
+        .await;
+    if !released {
+        tracing::warn!(
+            target: "claudette::chat",
+            chat_session_id = %chat_session_id,
+            pid,
+            "previous turn's bridge still running after the release timeout; claiming anyway"
+        );
     }
 }
 
