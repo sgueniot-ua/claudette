@@ -76,6 +76,9 @@ pub struct TurnArbiter {
     turn_start_seq: u64,
     buffered_notifications: Vec<TaskNotificationTrigger>,
     unsolicited_turns_started: u64,
+    /// Whether the unsolicited turn in progress was handed to a listener
+    /// that consumes it. Only then may a send fold into it.
+    unsolicited_handed: bool,
 }
 
 impl TurnArbiter {
@@ -85,12 +88,13 @@ impl TurnArbiter {
 
     /// Register a local stdin send before it is written.
     ///
-    /// With `allow_fold`, a send made while an unsolicited turn runs is not
-    /// registered and returns [`LocalSend::Folded`]. Without it the send is
-    /// always registered (the historical behavior: the caller attaches a
-    /// per-turn receiver regardless).
+    /// With `allow_fold`, a send made while an unsolicited turn that was
+    /// handed to a listener runs is not registered and returns
+    /// [`LocalSend::Folded`]. Otherwise the send is registered: the caller
+    /// attaches a per-turn receiver, which consumes the rest of a running
+    /// unsolicited turn nobody else consumes.
     pub fn register_local(&mut self, uuid: &str, allow_fold: bool) -> LocalSend {
-        if allow_fold && self.in_turn == Some(TurnOrigin::Unsolicited) {
+        if allow_fold && self.in_turn == Some(TurnOrigin::Unsolicited) && self.unsolicited_handed {
             return LocalSend::Folded;
         }
         let seq = self.next_seq;
@@ -126,6 +130,7 @@ impl TurnArbiter {
                     return None;
                 }
                 self.turn_start_seq = self.next_seq;
+                self.unsolicited_handed = false;
                 if self.pending_local.is_empty() {
                     self.in_turn = Some(TurnOrigin::Unsolicited);
                     self.unsolicited_turns_started += 1;
@@ -182,6 +187,15 @@ impl TurnArbiter {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// Record that the unsolicited turn just started was handed to a
+    /// listener. Call under the same lock as the [`Self::observe`] that
+    /// started it, so no send can be classified in between.
+    pub fn mark_unsolicited_handed(&mut self) {
+        if self.in_turn == Some(TurnOrigin::Unsolicited) {
+            self.unsolicited_handed = true;
         }
     }
 
@@ -342,6 +356,7 @@ mod tests {
             arbiter.observe(&ev(INIT), true),
             Some(TurnStart::Unsolicited { .. })
         ));
+        arbiter.mark_unsolicited_handed();
         assert_eq!(arbiter.register_local("u2", true), LocalSend::Folded);
         assert_eq!(
             feed(&mut arbiter, &[&echo("u2"), ASSISTANT, RESULT]),
@@ -360,12 +375,43 @@ mod tests {
             arbiter.observe(&ev(INIT), true),
             Some(TurnStart::Unsolicited { .. })
         ));
+        arbiter.mark_unsolicited_handed();
         assert_eq!(arbiter.register_local("u2", true), LocalSend::Folded);
         assert_eq!(arbiter.observe(&ev(RESULT), true), None);
         assert!(matches!(
             arbiter.observe(&ev(INIT), true),
             Some(TurnStart::Unsolicited { .. })
         ));
+    }
+
+    /// Nobody consumes an unsolicited turn that was not handed to a listener:
+    /// a send folded into it would vanish. It gets its own receiver instead,
+    /// which consumes the rest of that turn.
+    #[test]
+    fn send_during_an_unhanded_unsolicited_turn_is_not_folded() {
+        let mut arbiter = TurnArbiter::new();
+        assert!(matches!(
+            arbiter.observe(&ev(INIT), true),
+            Some(TurnStart::Unsolicited { .. })
+        ));
+        assert_eq!(arbiter.register_local("u2", true), LocalSend::Started);
+    }
+
+    /// Being handed is per turn: the next unsolicited turn starts unhanded.
+    #[test]
+    fn handed_flag_does_not_leak_into_the_next_turn() {
+        let mut arbiter = TurnArbiter::new();
+        assert!(matches!(
+            arbiter.observe(&ev(INIT), true),
+            Some(TurnStart::Unsolicited { .. })
+        ));
+        arbiter.mark_unsolicited_handed();
+        assert_eq!(arbiter.observe(&ev(RESULT), true), None);
+        assert!(matches!(
+            arbiter.observe(&ev(INIT), true),
+            Some(TurnStart::Unsolicited { .. })
+        ));
+        assert_eq!(arbiter.register_local("u3", true), LocalSend::Started);
     }
 
     #[test]

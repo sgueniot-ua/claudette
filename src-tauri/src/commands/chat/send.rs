@@ -2039,6 +2039,7 @@ pub async fn send_chat_message(
         let local_user_message_uuid = uuid::Uuid::new_v4().to_string();
         let may_fold_into_cli_turn =
             super::unsolicited_turns::listener_owns_unsolicited_turns(session, reuse_pid);
+        let active_pid_before_send = session.active_pid;
         session.active_pid = Some(reuse_pid);
         session.remember_local_user_message_uuid(local_user_message_uuid.clone());
         let turn_result = if is_native_compact {
@@ -2056,8 +2057,10 @@ pub async fn send_chat_message(
             Ok(TurnDispatch::Folded) => {
                 // Folded into a turn the CLI started on its own, like a steer:
                 // the user row is persisted and the unsolicited-turn listener's
-                // bridge owns the stream (and clears `active_pid` at its result).
+                // bridge owns the stream. The listener also owns `active_pid`
+                // for that turn (it may not have claimed it yet), so undo ours.
                 session.turn_count = session.turn_count.saturating_sub(1);
+                session.active_pid = active_pid_before_send;
                 return Ok(());
             }
             Err(e) => {

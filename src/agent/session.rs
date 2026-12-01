@@ -77,6 +77,10 @@ pub struct PersistentSession {
     /// Set once the receiver has been taken. Until then no unsolicited
     /// forwarder is created (it would block on a channel nobody reads).
     unsolicited_listener_attached: Arc<AtomicBool>,
+    /// Weak handle on the router's sender, to tell whether the listener still
+    /// holds the receiver. Weak so the channel still closes when the stdout
+    /// reader ends (which is how the listener learns the process is gone).
+    unsolicited_tx: mpsc::WeakUnboundedSender<UnsolicitedTurn>,
 }
 
 impl PersistentSession {
@@ -198,6 +202,7 @@ impl PersistentSession {
 
         let arbiter: SharedArbiter = Arc::new(std::sync::Mutex::new(TurnArbiter::new()));
         let (unsolicited_tx, unsolicited_rx) = mpsc::unbounded_channel();
+        let unsolicited_tx_weak = unsolicited_tx.downgrade();
         let unsolicited_listener_attached = Arc::new(AtomicBool::new(false));
         let router = Arc::new(StdoutRouter {
             pid,
@@ -261,6 +266,7 @@ impl PersistentSession {
             arbiter,
             unsolicited_rx: std::sync::Mutex::new(Some(unsolicited_rx)),
             unsolicited_listener_attached,
+            unsolicited_tx: unsolicited_tx_weak,
         })
     }
 
@@ -345,7 +351,9 @@ impl PersistentSession {
             let _ = self.event_tx.send(event);
         }
 
-        let allow_fold = allow_fold && self.unsolicited_listener_attached.load(Ordering::Acquire);
+        // The arbiter folds only into a turn it handed to the listener; also
+        // require that listener to still be there to consume it.
+        let allow_fold = allow_fold && self.unsolicited_listener_open();
         let outcome = lock_arbiter(&self.arbiter).register_local(user_message_uuid, allow_fold);
         if let Err(e) = self
             .write_user_message(build_stdin_message_with_uuid(
@@ -381,6 +389,14 @@ impl PersistentSession {
         self.unsolicited_listener_attached
             .store(true, Ordering::Release);
         Some(rx)
+    }
+
+    fn unsolicited_listener_open(&self) -> bool {
+        self.unsolicited_listener_attached.load(Ordering::Acquire)
+            && self
+                .unsolicited_tx
+                .upgrade()
+                .is_some_and(|tx| !tx.is_closed())
     }
 
     /// Origin of the turn the CLI is running right now, as seen in stream
@@ -620,18 +636,28 @@ impl StdoutRouter {
     /// receiver subscribed *before* its `init` is broadcast, so the consumer
     /// sees the whole turn.
     fn publish(&self, event: AgentEvent, top_level: bool) {
-        let start = lock_arbiter(&self.arbiter).observe(&event, top_level);
-        if let Some(TurnStart::Unsolicited { trigger }) = start
-            && self.listener_attached.load(Ordering::Acquire)
-            && !self.unsolicited_tx.is_closed()
         {
-            let handle = TurnHandle {
-                event_rx: spawn_turn_forwarder(self.tx.subscribe()),
-                pid: self.pid,
-            };
-            let _ = self
-                .unsolicited_tx
-                .send(UnsolicitedTurn { handle, trigger });
+            // One lock for classifying and handing over: a send registered in
+            // between would see an unhanded unsolicited turn and attach a
+            // second consumer to it.
+            let mut arbiter = lock_arbiter(&self.arbiter);
+            let start = arbiter.observe(&event, top_level);
+            if let Some(TurnStart::Unsolicited { trigger }) = start
+                && self.listener_attached.load(Ordering::Acquire)
+                && !self.unsolicited_tx.is_closed()
+            {
+                let handle = TurnHandle {
+                    event_rx: spawn_turn_forwarder(self.tx.subscribe()),
+                    pid: self.pid,
+                };
+                if self
+                    .unsolicited_tx
+                    .send(UnsolicitedTurn { handle, trigger })
+                    .is_ok()
+                {
+                    arbiter.mark_unsolicited_handed();
+                }
+            }
         }
         let _ = self.tx.send(event);
     }
@@ -1413,6 +1439,36 @@ mod tests {
         assert_eq!(
             router.arbiter.lock().unwrap().in_turn(),
             Some(TurnOrigin::Unsolicited)
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_handed_to_the_listener_absorbs_a_fold() {
+        let (router, _tx, _unsolicited_rx) = test_router();
+        router.publish_line(INIT);
+        assert_eq!(
+            router.arbiter.lock().unwrap().register_local("u1", true),
+            LocalSend::Folded
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_not_handed_to_a_listener_does_not_absorb_a_fold() {
+        let (router, _tx, unsolicited_rx) = test_router();
+        // The listener is gone: its channel is closed.
+        drop(unsolicited_rx);
+        router.publish_line(INIT);
+        assert_eq!(
+            router.arbiter.lock().unwrap().register_local("u1", true),
+            LocalSend::Started
+        );
+
+        let (router, _tx, _unsolicited_rx) = test_router();
+        router.listener_attached.store(false, Ordering::Release);
+        router.publish_line(INIT);
+        assert_eq!(
+            router.arbiter.lock().unwrap().register_local("u1", true),
+            LocalSend::Started
         );
     }
 
