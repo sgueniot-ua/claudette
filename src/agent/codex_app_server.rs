@@ -1733,6 +1733,13 @@ fn codex_mcp_servers_from_claude_config(mcp_config: &str) -> Option<Value> {
             continue;
         }
         object.remove("type");
+        // Claude's per-server `timeout` is in ms; Codex denies unknown fields
+        // and names the same knob `tool_timeout_sec`.
+        if let Some(timeout) = object.remove("timeout")
+            && let Some(ms) = timeout.as_u64()
+        {
+            object.insert("tool_timeout_sec".to_string(), json!(ms.div_ceil(1000)));
+        }
         codex_servers.insert(name.clone(), Value::Object(object));
     }
     (!codex_servers.is_empty()).then_some(Value::Object(codex_servers))
@@ -3877,6 +3884,31 @@ mod tests {
         assert_eq!(server["env"]["CLAUDETTE_AGENT_MCP_TOKEN"], "secret");
         assert!(server.get("type").is_none());
         assert_eq!(value["params"]["config"]["model_reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn thread_start_request_maps_claude_mcp_timeout_to_codex_tool_timeout() {
+        // Codex's MCP server config denies unknown fields: Claude's per-server
+        // `timeout` (ms) must become `tool_timeout_sec`, never pass through.
+        let request = build_thread_start_request(
+            8,
+            CodexThreadRequestParams {
+                model: Some("gpt-5.4"),
+                cwd: Path::new("/tmp/work"),
+                permission_level: CodexPermissionLevel::Readonly,
+                fast_mode: false,
+                reasoning_effort: None,
+                custom_instructions: None,
+                mcp_config: Some(
+                    r#"{"mcpServers":{"claudette":{"type":"stdio","command":"/app","timeout":100000000}}}"#,
+                ),
+            },
+        );
+        let value = serde_json::to_value(request).unwrap();
+
+        let server = &value["params"]["config"]["mcp_servers"]["claudette"];
+        assert!(server.get("timeout").is_none());
+        assert_eq!(server["tool_timeout_sec"], 100_000);
     }
 
     #[test]

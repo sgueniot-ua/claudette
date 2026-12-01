@@ -163,6 +163,13 @@ fn windows_command_arg_quote(value: &str) -> String {
     quoted
 }
 
+/// Per-server tool timeout for the `claudette` MCP server, in ms. `ask_user`
+/// and `request_review` block silently until the user answers; without this
+/// the CLI's 30-minute stdio idle timeout aborts them. A per-server `timeout`
+/// also raises that idle window, so this matches the CLI's default overall
+/// `MCP_TOOL_TIMEOUT` (~28h) and stays below `setTimeout`'s 2^31 ms ceiling.
+const CLAUDETTE_MCP_TOOL_TIMEOUT_MS: u64 = 100_000_000;
+
 fn inject_claudette_mcp_entry(
     base: Option<String>,
     handle: &BridgeHandle,
@@ -177,6 +184,7 @@ fn inject_claudette_mcp_entry(
         "type": "stdio",
         "command": exe,
         "args": ["--agent-mcp"],
+        "timeout": CLAUDETTE_MCP_TOOL_TIMEOUT_MS,
         "env": {
             claudette::agent_mcp::server::ENV_SOCKET_ADDR: handle.socket_addr,
             claudette::agent_mcp::server::ENV_TOKEN: handle.token,
@@ -272,6 +280,21 @@ mod mcp_inject_tests {
         assert_eq!(env["CLAUDETTE_MCP_SOCKET"], "/tmp/cmcp/abc.sock");
         assert_eq!(env["CLAUDETTE_MCP_TOKEN"], "secret");
         assert_eq!(env["CLAUDETTE_MCP_INTERACTION"], "true");
+    }
+
+    #[test]
+    fn inject_sets_long_tool_timeout_for_blocking_interaction_tools() {
+        // Without a per-server timeout the CLI aborts a stdio tool call that
+        // stays silent for 30 minutes, which kills `ask_user` /
+        // `request_review` while the user is away.
+        let merged = inject_claudette_mcp_entry(None, &handle(), true)
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            v["mcpServers"]["claudette"]["timeout"].as_u64(),
+            Some(super::CLAUDETTE_MCP_TOOL_TIMEOUT_MS)
+        );
     }
 
     #[test]
