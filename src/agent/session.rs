@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::env::WorkspaceEnv;
 use crate::process::sanitize_claude_subprocess_env;
@@ -36,6 +36,12 @@ pub struct UnsolicitedTurn {
     pub handle: TurnHandle,
     /// Terminal top-level task notifications seen since the previous turn.
     pub trigger: Vec<TaskNotificationTrigger>,
+    /// Resolves with the top-level user echo whose uuid Claudette did not
+    /// write that opens the turn (a Remote Control message, relayed before or
+    /// after its `init`), or `None` once the turn's first top-level output
+    /// shows there is none. Resolved before the deciding event reaches
+    /// `handle`. A dropped sender (process gone) means `None`.
+    pub anchor_echo: oneshot::Receiver<Option<StreamEvent>>,
 }
 
 /// Outcome of [`PersistentSession::send_turn_or_fold`].
@@ -210,6 +216,7 @@ impl PersistentSession {
             arbiter: arbiter.clone(),
             unsolicited_tx,
             listener_attached: unsolicited_listener_attached.clone(),
+            pending_anchor: std::sync::Mutex::new(None),
         });
 
         // Background stdout reader — runs for the session lifetime.
@@ -604,6 +611,9 @@ struct StdoutRouter {
     arbiter: SharedArbiter,
     unsolicited_tx: mpsc::UnboundedSender<UnsolicitedTurn>,
     listener_attached: Arc<AtomicBool>,
+    /// Anchor sender of the last unsolicited turn handed to the listener,
+    /// until the arbiter decides that turn's anchor.
+    pending_anchor: std::sync::Mutex<Option<oneshot::Sender<Option<StreamEvent>>>>,
 }
 
 impl StdoutRouter {
@@ -613,7 +623,13 @@ impl StdoutRouter {
                 let probed = matches!(
                     &event,
                     StreamEvent::System { subtype, .. } if subtype == "init"
-                ) || matches!(&event, StreamEvent::Result { .. });
+                ) || matches!(
+                    &event,
+                    StreamEvent::Result { .. }
+                        | StreamEvent::User { .. }
+                        | StreamEvent::Assistant { .. }
+                        | StreamEvent::Stream { .. }
+                );
                 let top_level = !probed || !line_has_parent_tool_use_id(line);
                 self.publish(AgentEvent::Stream(event), top_level);
             }
@@ -642,21 +658,39 @@ impl StdoutRouter {
             // second consumer to it.
             let mut arbiter = lock_arbiter(&self.arbiter);
             let start = arbiter.observe(&event, top_level);
-            if let Some(TurnStart::Unsolicited { trigger }) = start
-                && self.listener_attached.load(Ordering::Acquire)
-                && !self.unsolicited_tx.is_closed()
-            {
-                let handle = TurnHandle {
-                    event_rx: spawn_turn_forwarder(self.tx.subscribe()),
-                    pid: self.pid,
-                };
-                if self
-                    .unsolicited_tx
-                    .send(UnsolicitedTurn { handle, trigger })
-                    .is_ok()
+            let mut pending_anchor = self
+                .pending_anchor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(TurnStart::Unsolicited { trigger }) = start {
+                // A sender left from an earlier turn is stale: drop it.
+                *pending_anchor = None;
+                if self.listener_attached.load(Ordering::Acquire)
+                    && !self.unsolicited_tx.is_closed()
                 {
-                    arbiter.mark_unsolicited_handed();
+                    let handle = TurnHandle {
+                        event_rx: spawn_turn_forwarder(self.tx.subscribe()),
+                        pid: self.pid,
+                    };
+                    let (anchor_tx, anchor_echo) = oneshot::channel();
+                    if self
+                        .unsolicited_tx
+                        .send(UnsolicitedTurn {
+                            handle,
+                            trigger,
+                            anchor_echo,
+                        })
+                        .is_ok()
+                    {
+                        arbiter.mark_unsolicited_handed();
+                        *pending_anchor = Some(anchor_tx);
+                    }
                 }
+            }
+            if let Some(decision) = arbiter.take_anchor_decision()
+                && let Some(anchor_tx) = pending_anchor.take()
+            {
+                let _ = anchor_tx.send(decision);
             }
         }
         let _ = self.tx.send(event);
@@ -1398,6 +1432,7 @@ mod tests {
             arbiter: Arc::new(std::sync::Mutex::new(TurnArbiter::new())),
             unsolicited_tx,
             listener_attached: Arc::new(AtomicBool::new(true)),
+            pending_anchor: std::sync::Mutex::new(None),
         };
         (router, tx, unsolicited_rx)
     }
@@ -1418,6 +1453,66 @@ mod tests {
             drain(turn.handle.event_rx).await,
             vec!["init", "assistant", "result"]
         );
+    }
+
+    const REMOTE_ECHO: &str = r#"{"type":"user","uuid":"remote-1","isReplay":true,"message":{"role":"user","content":"from claude.ai"}}"#;
+
+    fn anchor_uuid(decision: Option<StreamEvent>) -> Option<String> {
+        decision.map(|event| match event {
+            StreamEvent::User { uuid, .. } => uuid.unwrap_or_default(),
+            other => panic!("anchor is not a user event: {other:?}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn remote_echo_before_init_resolves_the_anchor() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.publish_line(REMOTE_ECHO);
+        router.publish_line(INIT);
+        let mut turn = unsolicited_rx.try_recv().expect("unsolicited turn pushed");
+        let decision = turn.anchor_echo.try_recv().expect("decided at init");
+        assert_eq!(anchor_uuid(decision).as_deref(), Some("remote-1"));
+    }
+
+    #[tokio::test]
+    async fn anchor_is_resolved_before_the_deciding_event_is_forwarded() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.publish_line(INIT);
+        let mut turn = unsolicited_rx.try_recv().expect("unsolicited turn pushed");
+        router.publish_line(
+            r#"{"type":"user","parent_tool_use_id":"toolu_a1","uuid":"sub-1","message":{"role":"user","content":"sub"}}"#,
+        );
+        assert!(
+            turn.anchor_echo.try_recv().is_err(),
+            "subagent echo must not decide"
+        );
+        router.publish_line(REMOTE_ECHO);
+        let decision = turn.anchor_echo.try_recv().expect("decided by the echo");
+        assert_eq!(anchor_uuid(decision).as_deref(), Some("remote-1"));
+        router.publish_line(RESULT);
+        assert_eq!(
+            drain(turn.handle.event_rx).await,
+            vec![
+                "init".to_string(),
+                format!(
+                    "{:?}",
+                    stream(
+                        r#"{"type":"user","parent_tool_use_id":"toolu_a1","uuid":"sub-1","message":{"role":"user","content":"sub"}}"#
+                    )
+                ),
+                format!("{:?}", stream(REMOTE_ECHO)),
+                "result".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_without_echo_resolves_the_anchor_to_none() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.publish_line(INIT);
+        let mut turn = unsolicited_rx.try_recv().expect("unsolicited turn pushed");
+        router.publish_line(ASSISTANT);
+        assert_eq!(anchor_uuid(turn.anchor_echo.try_recv().unwrap()), None);
     }
 
     #[tokio::test]

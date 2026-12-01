@@ -63,9 +63,8 @@ pub(crate) enum UnsolicitedAnchor {
     Marker,
 }
 
-/// Choose the anchor of a CLI-started turn from its first top-level
-/// non-System event. `None` means `event` does not decide (System, stderr):
-/// keep reading.
+/// Classify one event as the anchor of a CLI-started turn. `None` means
+/// `event` does not decide (System, stderr).
 ///
 /// A replayed, non-synthetic user message with visible text whose uuid is not
 /// one Claudette wrote is a Remote Control message. `take_local_uuid` is only
@@ -94,6 +93,20 @@ pub(crate) fn classify_unsolicited_anchor(
         }
         _ => Some(UnsolicitedAnchor::Marker),
     }
+}
+
+/// The anchor of a CLI-started turn from the arbiter's candidate echo (see
+/// `UnsolicitedTurn::anchor_echo`): a Remote Control user row when the
+/// candidate is a foreign message with visible text, the marker otherwise.
+/// The candidate's uuid may still be one Claudette wrote without the arbiter
+/// knowing (a steer, a fold), hence `take_local_uuid`.
+pub(crate) fn anchor_from_candidate(
+    candidate: Option<StreamEvent>,
+    take_local_uuid: impl FnOnce(&str) -> bool,
+) -> UnsolicitedAnchor {
+    candidate
+        .and_then(|event| classify_unsolicited_anchor(&AgentEvent::Stream(event), take_local_uuid))
+        .unwrap_or(UnsolicitedAnchor::Marker)
 }
 
 /// Start the listener for `ps` unless one already runs for its process.
@@ -141,13 +154,50 @@ async fn claim_unsolicited_turn(
     pid: u32,
     turn: UnsolicitedTurn,
 ) {
-    let UnsolicitedTurn { handle, trigger } = turn;
+    let UnsolicitedTurn {
+        handle,
+        trigger,
+        mut anchor_echo,
+    } = turn;
     // Drop turns of a stale process right away instead of after the release
     // wait.
     if !claimable(app, chat_session_id, pid).await {
         return;
     }
-    wait_for_previous_turn_release(app, chat_session_id, pid).await;
+    // Wait for the previous turn's bridge and for the anchor decision
+    // together, reading this turn's events meanwhile so a long wait cannot
+    // overflow the session broadcast. The events read are replayed to the
+    // bridge.
+    //
+    // Remote Control's echo can arrive before `init` or after other events;
+    // the arbiter picks it from top-level events only (subagent events carry
+    // a `parent_tool_use_id` it reads from the raw line) and resolves
+    // `anchor_echo` before the deciding event is forwarded.
+    let mut event_rx = handle.event_rx;
+    let mut buffered = Vec::new();
+    let release = wait_for_previous_turn_release(app, chat_session_id, pid);
+    tokio::pin!(release);
+    let mut released = false;
+    let mut candidate = None;
+    let mut decided = false;
+    let mut stream_open = true;
+    while !(released && (decided || !stream_open)) {
+        tokio::select! {
+            biased;
+            () = &mut release, if !released => released = true,
+            decision = &mut anchor_echo, if !decided => {
+                candidate = decision.ok().flatten();
+                decided = true;
+            }
+            event = event_rx.recv(), if stream_open => match event {
+                Some(event) => buffered.push(event),
+                None => stream_open = false,
+            },
+        }
+    }
+    if !decided {
+        candidate = anchor_echo.try_recv().ok().flatten();
+    }
 
     let anchor_id = uuid::Uuid::new_v4().to_string();
     let top_level_tasks = {
@@ -181,28 +231,15 @@ async fn claim_unsolicited_turn(
                 .as_ref()
                 .is_some_and(|id| top_level_tasks.contains(id))
     });
-    // Remote Control's echo may follow `init` (only verified for local turns),
-    // so the anchor is chosen on the first non-System event. The events read
-    // meanwhile are replayed to the bridge.
-    let mut event_rx = handle.event_rx;
-    let mut buffered = Vec::new();
-    let mut anchor = UnsolicitedAnchor::Marker;
-    while let Some(event) = event_rx.recv().await {
-        let decided = {
-            let app_state = app.state::<AppState>();
-            let mut agents = app_state.agents.write().await;
-            classify_unsolicited_anchor(&event, |uuid| {
-                agents
-                    .get_mut(chat_session_id)
-                    .is_some_and(|session| session.take_local_user_message_uuid(uuid))
-            })
-        };
-        buffered.push(event);
-        if let Some(decided) = decided {
-            anchor = decided;
-            break;
-        }
-    }
+    let anchor = {
+        let app_state = app.state::<AppState>();
+        let mut agents = app_state.agents.write().await;
+        anchor_from_candidate(candidate, |uuid| {
+            agents
+                .get_mut(chat_session_id)
+                .is_some_and(|session| session.take_local_user_message_uuid(uuid))
+        })
+    };
     let (role, content) = match anchor {
         UnsolicitedAnchor::RemoteUser(text) => (ChatRole::User, text),
         UnsolicitedAnchor::Marker => (ChatRole::System, marker),
@@ -496,6 +533,39 @@ mod tests {
     }
 
     const REMOTE_ECHO: &str = r#"{"type":"user","uuid":"remote-1","isReplay":true,"message":{"role":"user","content":"ping from claude.ai"}}"#;
+
+    #[test]
+    fn candidate_with_foreign_text_is_a_remote_user_row() {
+        let candidate = match ev(REMOTE_ECHO) {
+            AgentEvent::Stream(event) => event,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            anchor_from_candidate(Some(candidate), |_| false),
+            UnsolicitedAnchor::RemoteUser("ping from claude.ai".to_string())
+        );
+    }
+
+    /// A steer or fold echo the arbiter did not know about is still local.
+    #[test]
+    fn candidate_with_a_local_uuid_is_the_marker() {
+        let candidate = match ev(REMOTE_ECHO) {
+            AgentEvent::Stream(event) => event,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            anchor_from_candidate(Some(candidate), |uuid| uuid == "remote-1"),
+            UnsolicitedAnchor::Marker
+        );
+    }
+
+    #[test]
+    fn no_candidate_is_the_marker() {
+        assert_eq!(
+            anchor_from_candidate(None, |_| panic!()),
+            UnsolicitedAnchor::Marker
+        );
+    }
 
     #[test]
     fn anchor_skips_system_events_and_stderr() {

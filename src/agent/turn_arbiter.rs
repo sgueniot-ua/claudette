@@ -79,6 +79,15 @@ pub struct TurnArbiter {
     /// Whether the unsolicited turn in progress was handed to a listener
     /// that consumes it. Only then may a send fold into it.
     unsolicited_handed: bool,
+    /// First top-level user echo with a uuid Claudette did not write, seen
+    /// while idle: Remote Control can relay its message before the `init` of
+    /// the turn that answers it.
+    idle_foreign_echo: Option<StreamEvent>,
+    /// True while the anchor of the unsolicited turn in progress is still
+    /// being looked for in its first events.
+    anchor_scan: bool,
+    /// Anchor decision not yet taken by [`Self::take_anchor_decision`].
+    anchor_decision: Option<Option<StreamEvent>>,
 }
 
 impl TurnArbiter {
@@ -113,17 +122,26 @@ impl TurnArbiter {
 
     /// Feed one event, in stream order, before it is broadcast.
     ///
-    /// `top_level` is only consulted for `system/init` and `result`: it must be
-    /// false when the raw line carries a non-null `parent_tool_use_id`.
+    /// `top_level` must be false when the raw line carries a non-null
+    /// `parent_tool_use_id` (a subagent event). It is consulted for `init`,
+    /// `result`, and the user / assistant / partial events that decide the
+    /// anchor of an unsolicited turn.
     pub fn observe(&mut self, event: &AgentEvent, top_level: bool) -> Option<TurnStart> {
         let event = match event {
             AgentEvent::ProcessExited(_) => {
+                let scanning = self.anchor_scan;
                 *self = Self::default();
+                if scanning {
+                    self.anchor_decision = Some(None);
+                }
                 return None;
             }
             AgentEvent::Stderr(_) => return None,
             AgentEvent::Stream(event) => event,
         };
+        if top_level {
+            self.scan_for_anchor(event);
+        }
         match event {
             StreamEvent::System { subtype, .. } if subtype == "init" => {
                 if !top_level || self.in_turn.is_some() {
@@ -131,9 +149,16 @@ impl TurnArbiter {
                 }
                 self.turn_start_seq = self.next_seq;
                 self.unsolicited_handed = false;
+                let idle_echo = self.idle_foreign_echo.take();
                 if self.pending_local.is_empty() {
                     self.in_turn = Some(TurnOrigin::Unsolicited);
                     self.unsolicited_turns_started += 1;
+                    // A message relayed before `init` anchors the turn at
+                    // once; otherwise look for one in the turn's first events.
+                    match idle_echo {
+                        Some(echo) => self.anchor_decision = Some(Some(echo)),
+                        None => self.anchor_scan = true,
+                    }
                     Some(TurnStart::Unsolicited {
                         trigger: std::mem::take(&mut self.buffered_notifications),
                     })
@@ -167,6 +192,9 @@ impl TurnArbiter {
             StreamEvent::User {
                 uuid: Some(uuid), ..
             } => {
+                if self.is_foreign_echo(event, top_level) && self.in_turn.is_none() {
+                    self.idle_foreign_echo.get_or_insert_with(|| event.clone());
+                }
                 self.unregister_local(uuid);
                 None
             }
@@ -188,6 +216,46 @@ impl TurnArbiter {
             }
             _ => None,
         }
+    }
+
+    /// A top-level, non-synthetic user event whose uuid is not a pending
+    /// local send: a candidate Remote Control message. (Echoes of sends whose
+    /// registration is gone, e.g. steers, are filtered out by the consumer.)
+    fn is_foreign_echo(&self, event: &StreamEvent, top_level: bool) -> bool {
+        match event {
+            StreamEvent::User {
+                uuid: Some(uuid),
+                is_synthetic: false,
+                ..
+            } => top_level && !self.pending_local.iter().any(|p| &p.uuid == uuid),
+            _ => false,
+        }
+    }
+
+    /// While the anchor of an unsolicited turn is undecided, a foreign echo
+    /// decides it; the first top-level output (assistant message, partial
+    /// message, `result`) ends the scan without one. Only called for
+    /// top-level events: subagent events never decide.
+    fn scan_for_anchor(&mut self, event: &StreamEvent) {
+        if !self.anchor_scan {
+            return;
+        }
+        let decision = match event {
+            StreamEvent::User { .. } if self.is_foreign_echo(event, true) => Some(event.clone()),
+            StreamEvent::Assistant { .. }
+            | StreamEvent::Stream { .. }
+            | StreamEvent::Result { .. } => None,
+            _ => return,
+        };
+        self.anchor_scan = false;
+        self.anchor_decision = Some(decision);
+    }
+
+    /// The anchor decision for the unsolicited turn in progress, once made:
+    /// `Some(Some(echo))` when a foreign user echo opens it, `Some(None)` when
+    /// none does. Returned once.
+    pub fn take_anchor_decision(&mut self) -> Option<Option<StreamEvent>> {
+        self.anchor_decision.take()
     }
 
     /// Record that the unsolicited turn just started was handed to a
@@ -215,6 +283,9 @@ mod tests {
     use crate::agent::types::parse_stream_line;
 
     fn ev(line: &str) -> AgentEvent {
+        if line == "exit" {
+            return AgentEvent::ProcessExited(Some(0));
+        }
         AgentEvent::Stream(parse_stream_line(line).expect("fixture line parses"))
     }
 
@@ -235,13 +306,40 @@ mod tests {
         )
     }
 
+    /// Fixtures are compact JSON, so a quoted value means a subagent event.
+    fn top_level(line: &str) -> bool {
+        !line.contains(r#""parent_tool_use_id":""#)
+    }
+
     /// Feed lines; return every turn start observed, in order.
     fn feed(arbiter: &mut TurnArbiter, lines: &[&str]) -> Vec<TurnStart> {
         lines
             .iter()
-            .filter_map(|line| arbiter.observe(&ev(line), true))
+            .filter_map(|line| arbiter.observe(&ev(line), top_level(line)))
             .collect()
     }
+
+    /// Feed lines; return the anchor decision of the unsolicited turn, as the
+    /// uuid of the chosen echo, once it is made.
+    fn anchor_after(arbiter: &mut TurnArbiter, lines: &[&str]) -> Option<Option<String>> {
+        let mut decision = None;
+        for line in lines {
+            arbiter.observe(&ev(line), top_level(line));
+            if let Some(made) = arbiter.take_anchor_decision() {
+                assert!(decision.is_none(), "anchor decided twice");
+                decision = Some(made.map(|event| match event {
+                    StreamEvent::User { uuid, .. } => uuid.unwrap_or_default(),
+                    other => panic!("anchor is not a user event: {other:?}"),
+                }));
+            }
+        }
+        decision
+    }
+
+    const SUBAGENT_ASSISTANT: &str = r#"{"type":"assistant","parent_tool_use_id":"toolu_a1","message":{"content":[{"type":"text","text":"working"}]}}"#;
+    const SUBAGENT_USER: &str = r#"{"type":"user","parent_tool_use_id":"toolu_a1","uuid":"sub-1","message":{"role":"user","content":"sub prompt"}}"#;
+    const PARTIAL: &str =
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{}}}"#;
 
     /// Run a complete local turn `uuid` (registered while idle).
     fn local_turn(arbiter: &mut TurnArbiter, uuid: &str) {
@@ -496,6 +594,108 @@ mod tests {
         let starts = feed(&mut arbiter, &[INIT, &echo("remote-uuid"), ASSISTANT]);
         assert_eq!(starts, vec![TurnStart::Unsolicited { trigger: vec![] }]);
         assert_eq!(arbiter.in_turn(), Some(TurnOrigin::Unsolicited));
+    }
+
+    /// Remote Control echo written while idle, before the CLI's `init`.
+    #[test]
+    fn remote_echo_before_init_anchors_the_turn() {
+        let mut arbiter = TurnArbiter::new();
+        let remote = echo("remote-1");
+        assert_eq!(
+            anchor_after(&mut arbiter, &[&remote, INIT, ASSISTANT]),
+            Some(Some("remote-1".to_string()))
+        );
+    }
+
+    /// Remote Control echo after `init` and after other events.
+    #[test]
+    fn remote_echo_after_init_and_system_events_anchors_the_turn() {
+        let mut arbiter = TurnArbiter::new();
+        let remote = echo("remote-1");
+        assert_eq!(
+            anchor_after(
+                &mut arbiter,
+                &[
+                    INIT,
+                    r#"{"type":"system","subtype":"status","status":"requesting"}"#,
+                    &remote,
+                    ASSISTANT,
+                ],
+            ),
+            Some(Some("remote-1".to_string()))
+        );
+    }
+
+    /// Subagent events never decide: not their echo-like user events, not
+    /// their assistant events, before or after `init`.
+    #[test]
+    fn subagent_events_never_decide_the_anchor() {
+        let mut arbiter = TurnArbiter::new();
+        let remote = echo("remote-1");
+        assert_eq!(
+            anchor_after(
+                &mut arbiter,
+                &[
+                    SUBAGENT_USER,
+                    INIT,
+                    SUBAGENT_ASSISTANT,
+                    SUBAGENT_USER,
+                    &remote,
+                    ASSISTANT,
+                ],
+            ),
+            Some(Some("remote-1".to_string()))
+        );
+    }
+
+    /// No echo before the first top-level assistant output: the scan stops
+    /// there with no anchor echo (the turn gets the marker row).
+    #[test]
+    fn anchor_scan_stops_at_the_first_top_level_output() {
+        let mut arbiter = TurnArbiter::new();
+        assert_eq!(anchor_after(&mut arbiter, &[INIT, PARTIAL]), Some(None));
+        let mut arbiter = TurnArbiter::new();
+        let late = echo("late");
+        assert_eq!(
+            anchor_after(&mut arbiter, &[INIT, ASSISTANT, &late, RESULT]),
+            Some(None)
+        );
+        let mut arbiter = TurnArbiter::new();
+        assert_eq!(anchor_after(&mut arbiter, &[INIT, RESULT]), Some(None));
+        let mut arbiter = TurnArbiter::new();
+        assert_eq!(
+            anchor_after(&mut arbiter, &[INIT, "exit"]),
+            Some(None),
+            "process exit ends the scan"
+        );
+    }
+
+    /// Echoes of Claudette's own sends are never anchor candidates.
+    #[test]
+    fn local_echo_is_not_an_anchor_candidate() {
+        let mut arbiter = TurnArbiter::new();
+        // A send registered without fold while an unsolicited turn runs.
+        assert_eq!(anchor_after(&mut arbiter, &[INIT]), None);
+        assert_eq!(arbiter.register_local("u1", false), LocalSend::Started);
+        let local = echo("u1");
+        assert_eq!(anchor_after(&mut arbiter, &[&local, ASSISTANT]), Some(None));
+    }
+
+    /// An idle echo is remembered only until the next turn: a local turn
+    /// discards it, so it cannot anchor a later unsolicited turn.
+    #[test]
+    fn idle_echo_is_discarded_by_a_local_turn() {
+        let mut arbiter = TurnArbiter::new();
+        let remote = echo("remote-1");
+        let local = echo("u1");
+        assert_eq!(anchor_after(&mut arbiter, &[&remote]), None);
+        assert_eq!(arbiter.register_local("u1", true), LocalSend::Started);
+        assert_eq!(
+            anchor_after(&mut arbiter, &[INIT, &local, ASSISTANT, RESULT]),
+            None,
+            "a local turn has no anchor decision"
+        );
+        assert_eq!(anchor_after(&mut arbiter, &[INIT, ASSISTANT]), Some(None));
     }
 
     #[test]
