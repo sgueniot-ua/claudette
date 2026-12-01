@@ -6,7 +6,7 @@ use crate::env_provider::ResolvedEnv;
 use super::codex_app_server::CodexAppServerSession;
 use super::{
     AgentEvent, AgentSettings, ControlResponsePayload, FileAttachment, PersistentSession,
-    TurnHandle,
+    TurnDispatch, TurnHandle, TurnOrigin, UnsolicitedTurn,
 };
 
 /// Identifies the process protocol used by an agent session.
@@ -145,6 +145,56 @@ impl AgentSession {
                     .await
             }
             Self::CodexAppServer(session) => session.send_turn(prompt, attachments).await,
+        }
+    }
+
+    /// See [`PersistentSession::send_turn_or_fold`]. Codex app-server turns
+    /// are always started by the client, so it never folds.
+    pub async fn send_turn_or_fold(
+        &self,
+        prompt: &str,
+        attachments: &[FileAttachment],
+        user_message_uuid: &str,
+    ) -> Result<TurnDispatch, String> {
+        match self {
+            Self::ClaudeCode(session) => {
+                session
+                    .send_turn_or_fold(prompt, attachments, user_message_uuid)
+                    .await
+            }
+            Self::CodexAppServer(session) => session
+                .send_turn(prompt, attachments)
+                .await
+                .map(TurnDispatch::Started),
+        }
+    }
+
+    /// See [`PersistentSession::take_unsolicited_turns`]. `None` for Codex
+    /// app-server, which does not start turns on its own.
+    pub fn take_unsolicited_turns(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<UnsolicitedTurn>> {
+        match self {
+            Self::ClaudeCode(session) => session.take_unsolicited_turns(),
+            Self::CodexAppServer(_) => None,
+        }
+    }
+
+    /// See [`PersistentSession::current_turn_origin`]. Always `None` for
+    /// Codex app-server (no turn arbiter).
+    pub fn current_turn_origin(&self) -> Option<TurnOrigin> {
+        match self {
+            Self::ClaudeCode(session) => session.current_turn_origin(),
+            Self::CodexAppServer(_) => None,
+        }
+    }
+
+    /// See [`PersistentSession::unsolicited_turns_started`]. Always 0 for
+    /// Codex app-server.
+    pub fn unsolicited_turns_started(&self) -> u64 {
+        match self {
+            Self::ClaudeCode(session) => session.unsolicited_turns_started(),
+            Self::CodexAppServer(_) => 0,
         }
     }
 

@@ -19,6 +19,7 @@ use super::args::{
 use super::binary::resolve_claude_path;
 use super::environment::{apply_teammate_command_override, build_agent_command};
 use super::process::{AgentEvent, TurnHandle};
+use super::turn_arbiter::{LocalSend, TaskNotificationTrigger, TurnArbiter, TurnOrigin, TurnStart};
 use super::types::{ControlResponsePayload, FileAttachment, StreamEvent, parse_stream_line};
 
 const CLAUDE_CODE_EXIT_AFTER_STOP_DELAY: &str = "CLAUDE_CODE_EXIT_AFTER_STOP_DELAY";
@@ -26,6 +27,26 @@ const PERSISTENT_SESSION_IDLE_KEEPALIVE_MS: &str = "2147483647";
 const PERSISTENT_SESSION_STDIN_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 type PersistentStdin = Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>;
+type SharedArbiter = Arc<std::sync::Mutex<TurnArbiter>>;
+
+/// A turn the CLI started on its own (no pending local send), e.g. after a
+/// background task completed. `handle` forwards that turn's events exactly
+/// like the handle returned by a local send.
+pub struct UnsolicitedTurn {
+    pub handle: TurnHandle,
+    /// Terminal top-level task notifications seen since the previous turn.
+    pub trigger: Vec<TaskNotificationTrigger>,
+}
+
+/// Outcome of [`PersistentSession::send_turn_or_fold`].
+pub enum TurnDispatch {
+    /// The prompt starts its own turn; consume it through the handle.
+    Started(TurnHandle),
+    /// The prompt was written while a CLI-started turn runs: the CLI folds it
+    /// into that turn, whose consumer (the unsolicited-turn listener) already
+    /// owns the stream. No handle is returned.
+    Folded,
+}
 
 /// A persistent Claude CLI process that stays alive across turns.
 ///
@@ -48,6 +69,14 @@ pub struct PersistentSession {
     /// re-broadcast avoids wasted work on every turn.
     invocation_emitted: AtomicBool,
     keep_alive_task: tokio::task::JoinHandle<()>,
+    /// Classifies each turn as local or CLI-started, in stream order.
+    arbiter: SharedArbiter,
+    /// Receiver of CLI-started turns, handed out once by
+    /// [`Self::take_unsolicited_turns`].
+    unsolicited_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<UnsolicitedTurn>>>,
+    /// Set once the receiver has been taken. Until then no unsolicited
+    /// forwarder is created (it would block on a channel nobody reads).
+    unsolicited_listener_attached: Arc<AtomicBool>,
 }
 
 impl PersistentSession {
@@ -167,9 +196,19 @@ impl PersistentSession {
         let invocation_line =
             super::args::format_redacted_invocation(&invocation_program, &invocation_args);
 
+        let arbiter: SharedArbiter = Arc::new(std::sync::Mutex::new(TurnArbiter::new()));
+        let (unsolicited_tx, unsolicited_rx) = mpsc::unbounded_channel();
+        let unsolicited_listener_attached = Arc::new(AtomicBool::new(false));
+        let router = Arc::new(StdoutRouter {
+            pid,
+            tx: event_tx.clone(),
+            arbiter: arbiter.clone(),
+            unsolicited_tx,
+            listener_attached: unsolicited_listener_attached.clone(),
+        });
+
         // Background stdout reader — runs for the session lifetime.
-        let tx = event_tx.clone();
-        let reader_pid = pid;
+        let stdout_router = router.clone();
         tokio::spawn(async move {
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
@@ -177,24 +216,7 @@ impl PersistentSession {
                 if line.trim().is_empty() {
                     continue;
                 }
-                match parse_stream_line(&line) {
-                    Ok(event) => {
-                        let _ = tx.send(AgentEvent::Stream(event));
-                    }
-                    Err(e) => {
-                        // Stamp the persistent CLI's PID so concurrent
-                        // sessions in a multi-instance dev run can be
-                        // demuxed in the log file.
-                        tracing::warn!(
-                            target: "claudette::agent",
-                            subsystem = "persistent",
-                            pid = reader_pid,
-                            error = %e,
-                            line = %line,
-                            "stream-json parse failed"
-                        );
-                    }
-                }
+                stdout_router.publish_line(&line);
             }
         });
 
@@ -223,11 +245,10 @@ impl PersistentSession {
         // Process exit watcher — broadcasts ProcessExited when the child dies.
         // Owns the child handle; the process stays alive until it exits naturally
         // (stdin closed) or is killed via stop_agent(pid).
-        let tx_exit = event_tx.clone();
         tokio::spawn(async move {
             let status = child.wait().await.ok().and_then(|s| s.code());
             let _ = stderr_task.await;
-            let _ = tx_exit.send(AgentEvent::ProcessExited(status));
+            router.publish(AgentEvent::ProcessExited(status), true);
         });
 
         Ok(Self {
@@ -237,6 +258,9 @@ impl PersistentSession {
             invocation_line,
             invocation_emitted: AtomicBool::new(false),
             keep_alive_task,
+            arbiter,
+            unsolicited_rx: std::sync::Mutex::new(Some(unsolicited_rx)),
+            unsolicited_listener_attached,
         })
     }
 
@@ -272,9 +296,42 @@ impl PersistentSession {
         attachments: &[FileAttachment],
         user_message_uuid: &str,
     ) -> Result<TurnHandle, String> {
-        // Subscribe BEFORE writing to stdin to avoid a race where a fast turn
-        // emits events before the receiver exists (broadcast doesn't replay).
-        let mut broadcast_rx = self.event_tx.subscribe();
+        match self
+            .dispatch_turn(prompt, attachments, user_message_uuid, false)
+            .await?
+        {
+            TurnDispatch::Started(handle) => Ok(handle),
+            TurnDispatch::Folded => {
+                unreachable!("dispatch_turn never folds without allow_fold")
+            }
+        }
+    }
+
+    /// Like [`Self::send_turn_with_uuid`], but when the CLI is running a turn
+    /// it started on its own and a listener consumes those turns (see
+    /// [`Self::take_unsolicited_turns`]), the prompt is folded into that turn
+    /// and [`TurnDispatch::Folded`] is returned instead of a new handle.
+    pub async fn send_turn_or_fold(
+        &self,
+        prompt: &str,
+        attachments: &[FileAttachment],
+        user_message_uuid: &str,
+    ) -> Result<TurnDispatch, String> {
+        self.dispatch_turn(prompt, attachments, user_message_uuid, true)
+            .await
+    }
+
+    async fn dispatch_turn(
+        &self,
+        prompt: &str,
+        attachments: &[FileAttachment],
+        user_message_uuid: &str,
+        allow_fold: bool,
+    ) -> Result<TurnDispatch, String> {
+        // Subscribe BEFORE registering with the arbiter and writing to stdin:
+        // once registered, the reader may classify and broadcast this turn's
+        // `init` at any moment, and broadcast doesn't replay.
+        let broadcast_rx = self.event_tx.subscribe();
 
         // Replay the captured invocation now that we have a receiver. Gated
         // by the AtomicBool so we only do the round-trip once per session;
@@ -288,52 +345,53 @@ impl PersistentSession {
             let _ = self.event_tx.send(event);
         }
 
-        self.write_user_message(build_stdin_message_with_uuid(
-            prompt,
-            attachments,
-            user_message_uuid,
-        ))
-        .await?;
-        let (mpsc_tx, mpsc_rx) = mpsc::channel::<AgentEvent>(128);
-        tokio::spawn(async move {
-            loop {
-                match broadcast_rx.recv().await {
-                    Ok(event) => {
-                        let is_turn_end =
-                            matches!(&event, AgentEvent::Stream(StreamEvent::Result { .. }));
-                        let is_process_exit = matches!(&event, AgentEvent::ProcessExited(_));
-                        // Forward to per-turn channel.
-                        if mpsc_tx.send(event).await.is_err() {
-                            break;
-                        }
-                        if is_turn_end || is_process_exit {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Lag here means events were produced faster
-                        // than the per-turn receiver consumed them and
-                        // the broadcast buffer dropped some — directly
-                        // observable as missing tool calls or a frozen
-                        // streaming UI for the affected session.
-                        // Logging at WARN with the count makes this
-                        // diagnosable from the log file alone.
-                        tracing::warn!(
-                            target: "claudette::agent",
-                            subsystem = "persistent",
-                            dropped_events = n,
-                            "broadcast lag — per-turn receiver missed events"
-                        );
-                    }
-                }
+        let allow_fold = allow_fold && self.unsolicited_listener_attached.load(Ordering::Acquire);
+        let outcome = lock_arbiter(&self.arbiter).register_local(user_message_uuid, allow_fold);
+        if let Err(e) = self
+            .write_user_message(build_stdin_message_with_uuid(
+                prompt,
+                attachments,
+                user_message_uuid,
+            ))
+            .await
+        {
+            if outcome == LocalSend::Started {
+                lock_arbiter(&self.arbiter).unregister_local(user_message_uuid);
             }
-        });
-
-        Ok(TurnHandle {
-            event_rx: mpsc_rx,
-            pid: self.pid,
+            return Err(e);
+        }
+        Ok(match outcome {
+            LocalSend::Folded => TurnDispatch::Folded,
+            LocalSend::Started => TurnDispatch::Started(TurnHandle {
+                event_rx: spawn_turn_forwarder(broadcast_rx),
+                pid: self.pid,
+            }),
         })
+    }
+
+    /// Take the receiver of turns the CLI starts on its own. Returns `Some`
+    /// once per process; unsolicited turns are only materialized after it has
+    /// been taken.
+    pub fn take_unsolicited_turns(&self) -> Option<mpsc::UnboundedReceiver<UnsolicitedTurn>> {
+        let rx = self
+            .unsolicited_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        self.unsolicited_listener_attached
+            .store(true, Ordering::Release);
+        Some(rx)
+    }
+
+    /// Origin of the turn the CLI is running right now, as seen in stream
+    /// order (ahead of any consumer). `None` while idle.
+    pub fn current_turn_origin(&self) -> Option<TurnOrigin> {
+        lock_arbiter(&self.arbiter).in_turn()
+    }
+
+    /// Number of turns the CLI has started on its own since it spawned.
+    pub fn unsolicited_turns_started(&self) -> u64 {
+        lock_arbiter(&self.arbiter).unsolicited_turns_started()
     }
 
     /// Send a user message to the currently active turn without creating a
@@ -505,6 +563,142 @@ impl Drop for PersistentSession {
     fn drop(&mut self) {
         self.keep_alive_task.abort();
     }
+}
+
+fn lock_arbiter(arbiter: &std::sync::Mutex<TurnArbiter>) -> std::sync::MutexGuard<'_, TurnArbiter> {
+    arbiter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Feeds the persistent process's output to the turn arbiter and the
+/// broadcast channel, in stream order.
+struct StdoutRouter {
+    pid: u32,
+    tx: tokio::sync::broadcast::Sender<AgentEvent>,
+    arbiter: SharedArbiter,
+    unsolicited_tx: mpsc::UnboundedSender<UnsolicitedTurn>,
+    listener_attached: Arc<AtomicBool>,
+}
+
+impl StdoutRouter {
+    fn publish_line(&self, line: &str) {
+        match parse_stream_line(line) {
+            Ok(event) => {
+                let is_init =
+                    matches!(&event, StreamEvent::System { subtype, .. } if subtype == "init");
+                let top_level = !is_init || !line_has_parent_tool_use_id(line);
+                self.publish(AgentEvent::Stream(event), top_level);
+            }
+            Err(e) => {
+                // Stamp the persistent CLI's PID so concurrent sessions in a
+                // multi-instance dev run can be demuxed in the log file.
+                tracing::warn!(
+                    target: "claudette::agent",
+                    subsystem = "persistent",
+                    pid = self.pid,
+                    error = %e,
+                    line = %line,
+                    "stream-json parse failed"
+                );
+            }
+        }
+    }
+
+    /// Classify `event`, then broadcast it. A CLI-started turn gets its
+    /// receiver subscribed *before* its `init` is broadcast, so the consumer
+    /// sees the whole turn.
+    fn publish(&self, event: AgentEvent, top_level: bool) {
+        let start = lock_arbiter(&self.arbiter).observe(&event, top_level);
+        if let Some(TurnStart::Unsolicited { trigger }) = start
+            && self.listener_attached.load(Ordering::Acquire)
+            && !self.unsolicited_tx.is_closed()
+        {
+            let handle = TurnHandle {
+                event_rx: spawn_turn_forwarder(self.tx.subscribe()),
+                pid: self.pid,
+            };
+            let _ = self
+                .unsolicited_tx
+                .send(UnsolicitedTurn { handle, trigger });
+        }
+        let _ = self.tx.send(event);
+    }
+}
+
+/// True when a raw stream-json line carries a non-null `parent_tool_use_id`,
+/// i.e. it was emitted by a subagent. `StreamEvent` does not parse the field.
+fn line_has_parent_tool_use_id(line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct ParentProbe {
+        #[serde(default)]
+        parent_tool_use_id: Option<serde_json::Value>,
+    }
+    serde_json::from_str::<ParentProbe>(line)
+        .ok()
+        .and_then(|probe| probe.parent_tool_use_id)
+        .is_some()
+}
+
+/// Forward one turn's events from the session broadcast into a per-turn
+/// channel, until the turn's `result` or the process exit.
+///
+/// Safety net: if broadcast lag dropped events, the turn's `result` may be
+/// among them; the next `init` then closes the forwarder so it does not
+/// swallow the following turn.
+fn spawn_turn_forwarder(
+    mut broadcast_rx: tokio::sync::broadcast::Receiver<AgentEvent>,
+) -> mpsc::Receiver<AgentEvent> {
+    let (mpsc_tx, mpsc_rx) = mpsc::channel::<AgentEvent>(128);
+    tokio::spawn(async move {
+        let mut seen_init = false;
+        let mut lagged = false;
+        loop {
+            match broadcast_rx.recv().await {
+                Ok(event) => {
+                    if matches!(&event, AgentEvent::Stream(StreamEvent::System { subtype, .. }) if subtype == "init")
+                    {
+                        if seen_init && lagged {
+                            tracing::warn!(
+                                target: "claudette::agent",
+                                subsystem = "persistent",
+                                "per-turn receiver lagged past its result — closing at the next init"
+                            );
+                            break;
+                        }
+                        seen_init = true;
+                    }
+                    let is_turn_end =
+                        matches!(&event, AgentEvent::Stream(StreamEvent::Result { .. }));
+                    let is_process_exit = matches!(&event, AgentEvent::ProcessExited(_));
+                    // Forward to per-turn channel.
+                    if mpsc_tx.send(event).await.is_err() {
+                        break;
+                    }
+                    if is_turn_end || is_process_exit {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    // Lag here means events were produced faster than the
+                    // per-turn receiver consumed them and the broadcast
+                    // buffer dropped some — directly observable as missing
+                    // tool calls or a frozen streaming UI for the affected
+                    // session. Logging at WARN with the count makes this
+                    // diagnosable from the log file alone.
+                    lagged = true;
+                    tracing::warn!(
+                        target: "claudette::agent",
+                        subsystem = "persistent",
+                        dropped_events = n,
+                        "broadcast lag — per-turn receiver missed events"
+                    );
+                }
+            }
+        }
+    });
+    mpsc_rx
 }
 
 fn build_task_stop_message(request_id: &str, task_id: &str) -> String {
@@ -1074,5 +1268,161 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["type"], "keep_alive");
         assert_eq!(parsed.as_object().unwrap().len(), 1);
+    }
+
+    fn stream(line: &str) -> AgentEvent {
+        AgentEvent::Stream(parse_stream_line(line).expect("fixture line parses"))
+    }
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+    const ASSISTANT: &str =
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+
+    async fn drain(mut rx: mpsc::Receiver<AgentEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(event) = rx.recv().await {
+            out.push(match event {
+                AgentEvent::Stream(StreamEvent::System { subtype, .. }) => subtype,
+                AgentEvent::Stream(StreamEvent::Assistant { .. }) => "assistant".to_string(),
+                AgentEvent::Stream(StreamEvent::Result { .. }) => "result".to_string(),
+                AgentEvent::ProcessExited(_) => "exited".to_string(),
+                other => format!("{other:?}"),
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn turn_forwarder_stops_after_result() {
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let turn_rx = spawn_turn_forwarder(rx);
+        for line in [INIT, ASSISTANT, RESULT, INIT, ASSISTANT] {
+            tx.send(stream(line)).unwrap();
+        }
+        assert_eq!(drain(turn_rx).await, vec!["init", "assistant", "result"]);
+    }
+
+    #[tokio::test]
+    async fn turn_forwarder_stops_at_process_exit() {
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let turn_rx = spawn_turn_forwarder(rx);
+        tx.send(stream(INIT)).unwrap();
+        tx.send(AgentEvent::ProcessExited(Some(1))).unwrap();
+        tx.send(stream(ASSISTANT)).unwrap();
+        assert_eq!(drain(turn_rx).await, vec!["init", "exited"]);
+    }
+
+    /// Safety net: when broadcast lag dropped this turn's `result`, the next
+    /// turn's `init` closes the forwarder instead of swallowing that turn.
+    #[tokio::test]
+    async fn turn_forwarder_stops_at_next_init_after_lag() {
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let mut turn_rx = spawn_turn_forwarder(rx);
+        tx.send(stream(INIT)).unwrap();
+        assert!(matches!(
+            turn_rx.recv().await,
+            Some(AgentEvent::Stream(StreamEvent::System { .. }))
+        ));
+        // No await between sends: the forwarder lags and only the last two
+        // events survive — the next turn's init and its first event.
+        for line in [ASSISTANT, ASSISTANT, RESULT, ASSISTANT, INIT, ASSISTANT] {
+            tx.send(stream(line)).unwrap();
+        }
+        assert_eq!(drain(turn_rx).await, Vec::<String>::new());
+    }
+
+    /// Without lag a second `init` is not treated as a turn boundary: the
+    /// CLI's turn always ends with `result`, and cutting a turn short on an
+    /// unverified mid-turn `init` would leave it without its `result`.
+    #[tokio::test]
+    async fn turn_forwarder_keeps_a_second_init_without_lag() {
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let turn_rx = spawn_turn_forwarder(rx);
+        for line in [INIT, INIT, ASSISTANT, RESULT] {
+            tx.send(stream(line)).unwrap();
+        }
+        assert_eq!(
+            drain(turn_rx).await,
+            vec!["init", "init", "assistant", "result"]
+        );
+    }
+
+    fn test_router() -> (
+        StdoutRouter,
+        tokio::sync::broadcast::Sender<AgentEvent>,
+        mpsc::UnboundedReceiver<UnsolicitedTurn>,
+    ) {
+        let (tx, _) = tokio::sync::broadcast::channel(64);
+        let (unsolicited_tx, unsolicited_rx) = mpsc::unbounded_channel();
+        let router = StdoutRouter {
+            pid: 42,
+            tx: tx.clone(),
+            arbiter: Arc::new(std::sync::Mutex::new(TurnArbiter::new())),
+            unsolicited_tx,
+            listener_attached: Arc::new(AtomicBool::new(true)),
+        };
+        (router, tx, unsolicited_rx)
+    }
+
+    #[tokio::test]
+    async fn unsolicited_turn_handle_receives_its_own_init() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        let notification = r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"done"}"#;
+        router.publish_line(notification);
+        router.publish_line(INIT);
+        router.publish_line(ASSISTANT);
+        router.publish_line(RESULT);
+        let turn = unsolicited_rx.try_recv().expect("unsolicited turn pushed");
+        assert_eq!(turn.handle.pid, 42);
+        assert_eq!(turn.trigger.len(), 1);
+        assert_eq!(turn.trigger[0].task_id, "b1");
+        assert_eq!(
+            drain(turn.handle.event_rx).await,
+            vec!["init", "assistant", "result"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_turn_is_not_pushed_as_unsolicited() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.arbiter.lock().unwrap().register_local("u1", true);
+        router.publish_line(INIT);
+        router.publish_line(RESULT);
+        assert!(unsolicited_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn no_unsolicited_turn_is_created_before_a_listener_attaches() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.listener_attached.store(false, Ordering::Release);
+        router.publish_line(INIT);
+        assert!(unsolicited_rx.try_recv().is_err());
+        // The arbiter still tracks the turn so sends are classified correctly.
+        assert_eq!(
+            router.arbiter.lock().unwrap().in_turn(),
+            Some(TurnOrigin::Unsolicited)
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_init_does_not_start_a_turn() {
+        let (router, _tx, mut unsolicited_rx) = test_router();
+        router.publish_line(
+            r#"{"type":"system","subtype":"init","session_id":"s1","parent_tool_use_id":"toolu_a1"}"#,
+        );
+        assert!(unsolicited_rx.try_recv().is_err());
+        assert_eq!(router.arbiter.lock().unwrap().in_turn(), None);
+    }
+
+    #[test]
+    fn parent_tool_use_id_probe_treats_null_as_top_level() {
+        assert!(!line_has_parent_tool_use_id(INIT));
+        assert!(!line_has_parent_tool_use_id(
+            r#"{"type":"system","subtype":"init","parent_tool_use_id":null}"#
+        ));
+        assert!(line_has_parent_tool_use_id(
+            r#"{"type":"system","subtype":"init","parent_tool_use_id":"toolu_1"}"#
+        ));
     }
 }

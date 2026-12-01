@@ -8,6 +8,7 @@ pub mod history_seeder;
 mod naming;
 mod process;
 mod session;
+pub mod turn_arbiter;
 mod types;
 pub mod workflow_progress;
 
@@ -34,7 +35,8 @@ pub use naming::{
     generate_branch_name, generate_session_name, persist_claude_custom_title, sanitize_branch_name,
 };
 pub use process::{AgentEvent, TurnHandle, run_turn, stop_agent, stop_agent_graceful};
-pub use session::PersistentSession;
+pub use session::{PersistentSession, TurnDispatch, UnsolicitedTurn};
+pub use turn_arbiter::{TaskNotificationTrigger, TurnOrigin};
 pub use types::{
     AssistantMessage, CompactMetadata, ContentBlock, ControlRequestInner, ControlResponsePayload,
     Delta, FileAttachment, InnerStreamEvent, StartContentBlock, StreamEvent, TokenUsage,
