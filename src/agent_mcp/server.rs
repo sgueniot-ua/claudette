@@ -87,8 +87,10 @@ pub async fn run_stdio() -> io::Result<()> {
 /// the user takes to answer, and must not stop later requests from being read
 /// or answered. A `notifications/cancelled` for an in-flight call aborts its
 /// task (dropping its bridge connection, which tells the parent to discard
-/// the pending prompt) and no response is written for it. On stdin EOF the
-/// loop stops reading, drains the calls still in flight, then returns.
+/// the pending prompt) and no response is written for it. On stdin EOF the CLI
+/// is going away: the calls still in flight are aborted (dropping their
+/// bridge connections, so Claudette discards their prompts) and the loop
+/// returns without answering them.
 pub async fn serve<R, W>(
     reader: R,
     writer: &mut W,
@@ -108,17 +110,13 @@ where
     // Dropping the set aborts any call still running (e.g. on a write error).
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut in_flight: HashMap<String, AbortHandle> = HashMap::new();
-    let mut stdin_open = true;
 
     loop {
-        if !stdin_open && in_flight.is_empty() {
-            return Ok(());
-        }
         let response = tokio::select! {
-            line = lines.next_line(), if stdin_open => {
+            line = lines.next_line() => {
+                // EOF: returning drops `tasks`, which aborts the calls in flight.
                 let Some(line) = line? else {
-                    stdin_open = false;
-                    continue;
+                    return Ok(());
                 };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -890,9 +888,25 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    /// Number of responses `serve` owes for `input`: one per request with an
+    /// `id` and one per unparseable line; notifications get none.
+    fn expected_responses(input: &str) -> usize {
+        input
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| {
+                serde_json::from_str::<Value>(line.trim())
+                    .map(|v| v.get("id").is_some())
+                    .unwrap_or(true)
+            })
+            .count()
+    }
+
     /// Walk `serve` through a scripted set of input lines, collecting the
     /// JSON responses written back. The bridge connection is unused for
-    /// inputs that don't reach `tools/call`.
+    /// inputs that don't reach `tools/call`. Stdin stays open until every
+    /// expected response is read (EOF aborts calls still in flight), then
+    /// closes so `serve` returns.
     async fn drive_serve(
         input: &str,
         socket_addr: &str,
@@ -900,14 +914,8 @@ mod tests {
         interaction_enabled: bool,
     ) -> Vec<Value> {
         let (mut client, server) = duplex(64 * 1024);
-        let (mut server_out, mut client_out) = duplex(64 * 1024);
-
-        // Feed input in a separate task.
-        let inp = input.to_string();
-        let writer_task = tokio::spawn(async move {
-            client.write_all(inp.as_bytes()).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
+        let (mut server_out, client_out) = duplex(64 * 1024);
+        client.write_all(input.as_bytes()).await.unwrap();
 
         let socket_addr = socket_addr.to_string();
         let token = token.to_string();
@@ -924,14 +932,32 @@ mod tests {
             .unwrap();
         });
 
-        // Read all output.
-        let mut buf = Vec::new();
-        client_out.read_to_end(&mut buf).await.unwrap();
-        let _ = writer_task.await;
-        let _ = server_task.await;
+        let timeout = std::time::Duration::from_secs(5);
+        let mut client_out = BufReader::new(client_out);
+        let mut lines = Vec::new();
+        for _ in 0..expected_responses(input) {
+            let mut line = String::new();
+            tokio::time::timeout(timeout, client_out.read_line(&mut line))
+                .await
+                .expect("timed out waiting for a response")
+                .unwrap();
+            lines.push(line);
+        }
+        client.shutdown().await.unwrap();
+        let mut rest = String::new();
+        tokio::time::timeout(timeout, client_out.read_to_string(&mut rest))
+            .await
+            .expect("serve must stop writing after stdin EOF")
+            .unwrap();
+        lines.push(rest);
+        tokio::time::timeout(timeout, server_task)
+            .await
+            .expect("serve must return after stdin EOF")
+            .unwrap();
 
-        let s = String::from_utf8(buf).unwrap();
-        s.lines()
+        lines
+            .iter()
+            .flat_map(|chunk| chunk.lines())
             .filter(|l| !l.is_empty())
             .map(|l| serde_json::from_str(l).expect("valid json"))
             .collect()
@@ -1298,6 +1324,42 @@ mod tests {
         assert!(
             !dropped.load(Ordering::SeqCst),
             "first call must still be pending"
+        );
+    }
+
+    /// The CLI is going away on stdin EOF: in-flight calls are aborted (their
+    /// bridge connections dropped) instead of awaited, and no response is
+    /// written for them.
+    #[tokio::test]
+    async fn stdin_eof_aborts_in_flight_calls() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(BlockingSink {
+            dropped: Arc::clone(&dropped),
+        });
+        let session = McpBridgeSession::start(sink).await.unwrap();
+        let mut srv = LiveServe::start(session.handle());
+
+        srv.send(&send_call(json!(1), "block")).await;
+        // Let the call reach the sink before closing stdin.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        srv.stdin.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut srv.task)
+            .await
+            .expect("serve must return promptly on stdin EOF")
+            .unwrap()
+            .unwrap();
+        let mut rest = String::new();
+        srv.stdout.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "", "an aborted call gets no response");
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "sink future should be dropped"
         );
     }
 
