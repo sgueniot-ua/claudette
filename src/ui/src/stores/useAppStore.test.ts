@@ -709,6 +709,44 @@ describe("agentQuestion lifecycle (per-workspace)", () => {
     expect(session.needs_attention).toBe(false);
     expect(session.attention_kind).toBeNull();
   });
+
+  // The backend can raise the next prompt while the answer to the previous
+  // one is still in flight. Clearing by the answered toolUseId must not wipe
+  // that newer prompt, or the sidebar shows "?" with no card in the chat.
+  it("clearAgentQuestion with a stale toolUseId keeps the newer question", () => {
+    const next = { ...makeQuestion(WS_ID), toolUseId: "tool-2" };
+    useAppStore.getState().setAgentQuestion(next);
+
+    useAppStore.getState().clearAgentQuestion(WS_ID, "tool-1");
+
+    expect(useAppStore.getState().agentQuestions[WS_ID]).toEqual(next);
+  });
+
+  it("clearAgentQuestion with the matching toolUseId removes the question", () => {
+    useAppStore.getState().setAgentQuestion(makeQuestion(WS_ID));
+
+    useAppStore.getState().clearAgentQuestion(WS_ID, "tool-1");
+
+    expect(useAppStore.getState().agentQuestions[WS_ID]).toBeUndefined();
+  });
+
+  it("clearPlanApproval with a stale toolUseId keeps the newer approval", () => {
+    const next = { ...makePlanApproval(WS_ID), toolUseId: "plan-2" };
+    useAppStore.getState().setPlanApproval(next);
+
+    useAppStore.getState().clearPlanApproval(WS_ID, "plan-1");
+
+    expect(useAppStore.getState().planApprovals[WS_ID]).toEqual(next);
+  });
+
+  it("clearAgentApproval with a stale toolUseId keeps the newer approval", () => {
+    const next = { ...makeApproval(WS_ID), toolUseId: "approval-2" };
+    useAppStore.getState().setAgentApproval(next);
+
+    useAppStore.getState().clearAgentApproval(WS_ID, "approval-1");
+
+    expect(useAppStore.getState().agentApprovals[WS_ID]).toEqual(next);
+  });
 });
 
 describe("chatSearch (per-workspace)", () => {
