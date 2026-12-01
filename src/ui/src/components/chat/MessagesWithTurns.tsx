@@ -5,6 +5,7 @@ import type { CompletedTurn, ToolActivity } from "../../stores/useAppStore";
 import type { AgentConclusion, ChatMessage, ChatAttachment } from "../../types/chat";
 import { collapsedToolGroupKey } from "./collapsedToolGroupKey";
 import { CompactionDivider } from "./CompactionDivider";
+import { BackgroundTaskDivider } from "./BackgroundTaskDivider";
 import { SyntheticContinuationMessage } from "./SyntheticContinuationMessage";
 import { SetupScriptBanner } from "./SetupScriptBanner";
 import type { DownloadableAttachment } from "../../utils/attachmentDownload";
@@ -21,6 +22,7 @@ import {
 import {
   parseCompactionSentinel,
   parseSyntheticSummarySentinel,
+  parseTaskNotificationSentinel,
 } from "../../utils/compactionSentinel";
 import { parseSetupScriptMessage } from "../../utils/setupScriptMessage";
 import { deriveTaskProgressByTurn } from "../../hooks/useTaskTracker";
@@ -739,6 +741,16 @@ export const MessagesWithTurns = memo(function MessagesWithTurns({
                 {renderTurns(globalOffset + idx)}
                 {renderLiveToolActivity(globalOffset + idx)}
                 <SyntheticContinuationMessage body={syntheticBody} />
+              </React.Fragment>
+            );
+          }
+          const taskNotification = parseTaskNotificationSentinel(msg.content);
+          if (taskNotification) {
+            return (
+              <React.Fragment key={msg.id}>
+                {renderTurns(globalOffset + idx)}
+                {renderLiveToolActivity(globalOffset + idx)}
+                <BackgroundTaskDivider notification={taskNotification} />
               </React.Fragment>
             );
           }

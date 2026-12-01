@@ -303,6 +303,9 @@
   "agents_done": "{{count}} done",
   "agents_failed": "{{count}} failed",
   "agents_stopped": "{{count}} stopped",
+  "background_task_finished": "Background task finished",
+  "background_task_ended": "Background task {{status}}",
+  "background_task_resumed": "Resumed after a background task",
   "agents_queued": "{{count}} queued",
   "task_progress_count": "{{completed}}/{{total}} tasks",
   "tab_rename_failed": "Rename failed: {{error}}"

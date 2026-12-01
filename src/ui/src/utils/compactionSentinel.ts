@@ -60,6 +60,54 @@ export function parseSyntheticSummarySentinel(content: string): string | null {
   return content.slice(SYNTHETIC_PREFIX.length);
 }
 
+const TASK_NOTIFICATION_PREFIX = "TASK_NOTIFICATION:";
+
+export interface BackgroundTaskNotification {
+  taskId: string | null;
+  toolUseId: string | null;
+  status: string | null;
+  summary: string | null;
+}
+
+export type TaskNotificationSentinel =
+  | { kind: "resumed" }
+  | { kind: "task_notification"; tasks: BackgroundTaskNotification[] };
+
+function stringOrNull(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+/** Parse a TASK_NOTIFICATION:{json} sentinel persisted for a turn the CLI
+ *  started on its own (e.g. after a background task finished). Returns null
+ *  for non-sentinel content or malformed JSON; unknown or missing fields are
+ *  tolerated (an unrecognised payload degrades to `resumed`). */
+export function parseTaskNotificationSentinel(
+  content: string,
+): TaskNotificationSentinel | null {
+  if (!content.startsWith(TASK_NOTIFICATION_PREFIX)) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(content.slice(TASK_NOTIFICATION_PREFIX.length));
+  } catch {
+    return null;
+  }
+  if (typeof data !== "object" || data === null) return null;
+  const { kind, tasks } = data as { kind?: unknown; tasks?: unknown };
+  if (kind !== "task_notification" || !Array.isArray(tasks)) {
+    return { kind: "resumed" };
+  }
+  const parsed = tasks
+    .filter((t): t is Record<string, unknown> => typeof t === "object" && t !== null)
+    .map((t) => ({
+      taskId: stringOrNull(t.task_id),
+      toolUseId: stringOrNull(t.tool_use_id),
+      status: stringOrNull(t.status),
+      summary: stringOrNull(t.summary),
+    }));
+  if (parsed.length === 0) return { kind: "resumed" };
+  return { kind: "task_notification", tasks: parsed };
+}
+
 /**
  * Scan a persisted chat-message list for COMPACTION: sentinels and
  * return the reconstructed CompactionEvent[] for the Zustand slice.

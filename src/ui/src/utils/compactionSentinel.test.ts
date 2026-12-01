@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   buildCompactionSentinel,
   parseCompactionSentinel,
+  parseTaskNotificationSentinel,
   buildSyntheticSummarySentinel,
   parseSyntheticSummarySentinel,
   extractCompactionEvents,
@@ -126,5 +127,43 @@ describe("extractCompactionEvents", () => {
       { ...sysMsg("m1", "COMPACTION:manual:100:50:1000"), role: "User" },
     ];
     expect(extractCompactionEvents(msgs)).toEqual([]);
+  });
+});
+
+describe("parseTaskNotificationSentinel", () => {
+  it("returns null for non-sentinel content", () => {
+    expect(parseTaskNotificationSentinel("hello")).toBeNull();
+  });
+
+  it("parses a task list", () => {
+    const content =
+      'TASK_NOTIFICATION:{"kind":"task_notification","tasks":[{"task_id":"t1","tool_use_id":"u1","status":"completed","summary":"Build done"},{"task_id":"t2","status":"failed"}]}';
+    expect(parseTaskNotificationSentinel(content)).toEqual({
+      kind: "task_notification",
+      tasks: [
+        { taskId: "t1", toolUseId: "u1", status: "completed", summary: "Build done" },
+        { taskId: "t2", toolUseId: null, status: "failed", summary: null },
+      ],
+    });
+  });
+
+  it("parses the resumed marker", () => {
+    expect(parseTaskNotificationSentinel('TASK_NOTIFICATION:{"kind":"resumed"}')).toEqual({
+      kind: "resumed",
+    });
+  });
+
+  it("returns null for malformed JSON", () => {
+    expect(parseTaskNotificationSentinel("TASK_NOTIFICATION:{oops")).toBeNull();
+    expect(parseTaskNotificationSentinel("TASK_NOTIFICATION:null")).toBeNull();
+  });
+
+  it("degrades to resumed when tasks are missing or empty", () => {
+    expect(
+      parseTaskNotificationSentinel('TASK_NOTIFICATION:{"kind":"task_notification"}'),
+    ).toEqual({ kind: "resumed" });
+    expect(
+      parseTaskNotificationSentinel('TASK_NOTIFICATION:{"kind":"task_notification","tasks":[null]}'),
+    ).toEqual({ kind: "resumed" });
   });
 });
