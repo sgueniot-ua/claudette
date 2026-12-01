@@ -13,17 +13,24 @@ use claudette::agent::background::{
 };
 use claudette::agent::workflow_progress::WorkflowActivityStatusEvent;
 use claudette::agent::{
-    AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, WorkflowProgressEntry,
-};
-use claudette::chat::{
-    BuildAssistantArgs, assistant_usage_fields_from_result, build_assistant_chat_message,
-    extract_assistant_text, extract_event_thinking,
+    AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, TaskNotificationTrigger,
+    TurnDispatch, TurnOrigin, WorkflowProgressEntry,
 };
 use claudette::db::{CLAUDETTE_TERMINAL_TITLE, Database};
 use claudette::model::{TerminalTab, TerminalTabKind};
 
-use crate::commands::chat::{AgentStreamPayload, now_iso};
+use crate::commands::chat::now_iso;
+use crate::commands::chat::unsolicited_turns::{
+    emit_turn_started, listener_owns_unsolicited_turns, persist_turn_anchor,
+    task_notification_marker, turn_bridge_ctx,
+};
 use crate::state::{AgentSessionState, AppState};
+
+use super::run_turn_bridge;
+
+/// How long the wake waits, after a terminal task notification, for the CLI
+/// to start its own turn before injecting the fallback prompt.
+const UNSOLICITED_TURN_GRACE: Duration = Duration::from_secs(3);
 
 pub(super) fn emit_agent_background_task_event(
     app: &AppHandle,
@@ -417,14 +424,33 @@ pub(super) fn should_defer_persistent_restart(session: &AgentSessionState) -> bo
     should_defer_persistent_restart_for_state(
         session.persistent_session.is_some(),
         !session.running_background_tasks.is_empty(),
+        session
+            .persistent_session
+            .as_ref()
+            .is_some_and(|ps| ps.current_turn_origin() == Some(TurnOrigin::Unsolicited)),
     )
 }
 
+/// A settings-driven restart would kill the CLI: defer it while the process
+/// owns background tasks or is running a turn it started on its own.
 fn should_defer_persistent_restart_for_state(
     has_persistent_session: bool,
     has_running_background_tasks: bool,
+    cli_started_turn_running: bool,
 ) -> bool {
-    has_persistent_session && has_running_background_tasks
+    has_persistent_session && (has_running_background_tasks || cli_started_turn_running)
+}
+
+/// Whether the wake should inject its fallback prompt once the grace period
+/// after a terminal task notification has elapsed. A CLI that answers task
+/// notifications itself has started a turn since the wake armed (or is in
+/// one); injecting then would only fold a duplicate prompt into it.
+fn should_inject_background_wake(
+    unsolicited_turns_at_arm: u64,
+    unsolicited_turns_now: u64,
+    turn_in_progress: bool,
+) -> bool {
+    unsolicited_turns_now == unsolicited_turns_at_arm && !turn_in_progress
 }
 
 #[derive(Default)]
@@ -695,7 +721,7 @@ fn resolve_workflow_activity(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn apply_task_notification_status(
+pub(in crate::commands::chat) async fn apply_task_notification_status(
     app: &AppHandle,
     db_path: &std::path::Path,
     workspace_id: &str,
@@ -931,7 +957,7 @@ pub(super) fn schedule_background_task_wake(
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         let app_state = app.state::<AppState>();
-        let Some(ps) = ({
+        let Some((ps, cli_turns_claimed)) = ({
             let mut agents = app_state.agents.write().await;
             let Some(session) = agents.get_mut(&chat_session_id) else {
                 return;
@@ -943,12 +969,21 @@ pub(super) fn schedule_background_task_wake(
                 return;
             }
             session.background_wake_active = true;
-            session.persistent_session.clone()
+            session.persistent_session.clone().map(|ps| {
+                // When the unsolicited-turn listener claims CLI-started turns,
+                // the wake is only a fallback for CLIs that don't start one.
+                let claimed = listener_owns_unsolicited_turns(session, ps.pid());
+                (ps, claimed)
+            })
         }) else {
             return;
         };
 
         let mut rx = ps.subscribe();
+        // Snapshot at subscription time: the stdout reader runs ahead of
+        // broadcast consumers, so by the time this loop sees the terminal
+        // notification the CLI's answering `init` may already be counted.
+        let unsolicited_turns_at_arm = ps.unsolicited_turns_started();
         let completion = loop {
             let event = match tokio::time::timeout(Duration::from_secs(600), rx.recv()).await {
                 Ok(Ok(event)) => event,
@@ -1046,6 +1081,21 @@ pub(super) fn schedule_background_task_wake(
         let trusted_output_file =
             clone_trusted_background_output_path(&app_state, &chat_session_id, &completion).await;
 
+        // Give the CLI the grace period to answer the notification with a turn
+        // of its own. The status is applied only afterwards so the listener
+        // still sees the task in `running_background_tasks` when it claims
+        // that turn (it decides the anchor row's content from that set).
+        let inject = if cli_turns_claimed {
+            tokio::time::sleep(UNSOLICITED_TURN_GRACE).await;
+            should_inject_background_wake(
+                unsolicited_turns_at_arm,
+                ps.unsolicited_turns_started(),
+                ps.current_turn_origin().is_some(),
+            )
+        } else {
+            true
+        };
+
         apply_task_notification_status(
             &app,
             &db_path,
@@ -1058,6 +1108,21 @@ pub(super) fn schedule_background_task_wake(
             completion.output_file.as_deref(),
         )
         .await;
+
+        if !inject {
+            let should_rearm = {
+                let mut agents = app_state.agents.write().await;
+                agents.get_mut(&chat_session_id).is_some_and(|session| {
+                    session.background_wake_active = false;
+                    !session.running_background_tasks.is_empty()
+                        && session.persistent_session.is_some()
+                })
+            };
+            if should_rearm {
+                schedule_background_task_wake(app, db_path, workspace_id, chat_session_id);
+            }
+            return;
+        }
 
         let trusted_output =
             read_background_output_for_prompt(trusted_output_file.as_deref()).await;
@@ -1079,11 +1144,28 @@ pub(super) fn schedule_background_task_wake(
         // broadcast receiver (not yet dropped).
         drain_pending_task_notifications(&mut rx, &app, &db_path, &workspace_id, &chat_session_id)
             .await;
-        let handle = match ps
-            .send_turn_with_uuid(&prompt, &[], &local_user_message_uuid)
-            .await
-        {
-            Ok(handle) => handle,
+        // When CLI-started turns are claimed, the CLI may still start one
+        // between the check above and this write: fold into it rather than
+        // attach a second consumer to the same turn.
+        let dispatch = if cli_turns_claimed {
+            ps.send_turn_or_fold(&prompt, &[], &local_user_message_uuid)
+                .await
+        } else {
+            ps.send_turn_with_uuid(&prompt, &[], &local_user_message_uuid)
+                .await
+                .map(TurnDispatch::Started)
+        };
+        let handle = match dispatch {
+            Ok(TurnDispatch::Started(handle)) => handle,
+            Ok(TurnDispatch::Folded) => {
+                // The listener's bridge owns that turn, clears `active_pid` at
+                // its result and re-arms the wake if tasks remain.
+                let mut agents = app_state.agents.write().await;
+                if let Some(session) = agents.get_mut(&chat_session_id) {
+                    session.background_wake_active = false;
+                }
+                return;
+            }
             Err(err) => {
                 tracing::warn!(
                     target: "claudette::chat",
@@ -1102,120 +1184,41 @@ pub(super) fn schedule_background_task_wake(
             }
         };
 
+        let anchor_id = uuid::Uuid::new_v4().to_string();
         {
             let mut agents = app_state.agents.write().await;
             if let Some(session) = agents.get_mut(&chat_session_id) {
                 session.active_pid = Some(handle.pid);
+                session.last_user_msg_id = Some(anchor_id.clone());
             }
         }
+        let trigger = TaskNotificationTrigger {
+            task_id: completion.task_id.clone(),
+            tool_use_id: completion.tool_use_id.clone(),
+            status: completion.status.clone(),
+            summary: completion.summary.clone(),
+            output_file: None,
+        };
+        persist_turn_anchor(
+            &app,
+            &db_path,
+            &workspace_id,
+            &chat_session_id,
+            anchor_id.clone(),
+            task_notification_marker(std::slice::from_ref(&trigger), |_| true),
+        );
+        emit_turn_started(&app, &workspace_id, &chat_session_id);
         crate::tray::rebuild_tray(&app);
 
-        let mut turn_rx = handle.event_rx;
-        let mut last_assistant_msg_id: Option<String> = None;
-        let mut pending_thinking: Option<String> = None;
-        let mut latest_usage: Option<claudette::agent::TokenUsage> = None;
-        // Gap 4: a wedged CLI (no Result, no exit) would block this loop forever
-        // and leave `background_wake_active` stuck true, permanently rejecting
-        // every future wake for the session. A live wake turn streams events
-        // frequently, so 600s of total silence is a hang — bail and skip the
-        // retry re-arm below rather than stacking a wake behind a maybe-live turn.
-        let mut wake_turn_wedged = false;
-
-        loop {
-            let event = match tokio::time::timeout(Duration::from_secs(600), turn_rx.recv()).await {
-                Ok(Some(event)) => event,
-                Ok(None) => break,
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        target: "claudette::chat",
-                        chat_session_id = %chat_session_id,
-                        "background wake turn produced no events for 600s; abandoning to avoid a stuck wake"
-                    );
-                    wake_turn_wedged = true;
-                    break;
-                }
-            };
-
-            apply_stream_task_notification(&event, &app, &db_path, &workspace_id, &chat_session_id)
-                .await;
-
-            super::route_turn_control_request(&app, &workspace_id, &chat_session_id, &event).await;
-
-            if let AgentEvent::Stream(StreamEvent::Stream {
-                event: InnerStreamEvent::MessageDelta { usage: Some(u) },
-            }) = &event
-            {
-                latest_usage = Some(u.clone());
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
-                let full_text = extract_assistant_text(message);
-                if let Some(t) = extract_event_thinking(message) {
-                    pending_thinking = Some(match pending_thinking.take() {
-                        Some(mut existing) => {
-                            existing.push_str(&t);
-                            existing
-                        }
-                        None => t,
-                    });
-                }
-                if !full_text.trim().is_empty()
-                    && let Ok(db) = Database::open(&db_path)
-                {
-                    let msg = build_assistant_chat_message(BuildAssistantArgs {
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                        content: full_text,
-                        thinking: pending_thinking.take(),
-                        usage: latest_usage.take(),
-                        created_at: now_iso(),
-                    });
-                    let msg_id = msg.id.clone();
-                    if db.insert_chat_message(&msg).is_ok() {
-                        last_assistant_msg_id = Some(msg_id);
-                    }
-                }
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Result {
-                total_cost_usd,
-                duration_ms,
-                usage,
-                ..
-            }) = &event
-                && let Ok(db) = Database::open(&db_path)
-                && let Some(ref msg_id) = last_assistant_msg_id
-            {
-                if let Some(usage) = usage {
-                    let usage = assistant_usage_fields_from_result(usage);
-                    let _ = db.update_chat_message_usage_if_missing(
-                        msg_id,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_input_tokens,
-                        usage.cache_creation_input_tokens,
-                    );
-                }
-                if let (Some(cost), Some(dur)) = (total_cost_usd, duration_ms) {
-                    let _ = db.update_chat_message_cost(msg_id, *cost, *dur);
-                }
-            }
-
-            let is_done = matches!(
-                &event,
-                AgentEvent::Stream(StreamEvent::Result { .. }) | AgentEvent::ProcessExited(_)
-            );
-
-            let payload = AgentStreamPayload {
-                workspace_id: workspace_id.clone(),
-                chat_session_id: chat_session_id.clone(),
-                event,
-            };
-            let _ = app.emit("agent-stream", &payload);
-
-            if is_done {
-                break;
-            }
+        if let Some(ctx) = turn_bridge_ctx(
+            &app,
+            &db_path,
+            &workspace_id,
+            &chat_session_id,
+            handle.pid,
+            anchor_id,
+        ) {
+            run_turn_bridge(ctx, handle.event_rx).await;
         }
 
         let should_retry = {
@@ -1232,9 +1235,7 @@ pub(super) fn schedule_background_task_wake(
         };
         crate::tray::rebuild_tray(&app);
 
-        // Skip the re-arm if the turn wedged: a duplicate wake stacked behind a
-        // possibly-still-live turn would violate the single-turn invariant.
-        if should_retry && !wake_turn_wedged {
+        if should_retry {
             tokio::time::sleep(Duration::from_secs(5)).await;
             schedule_background_task_wake(app, db_path, workspace_id, chat_session_id);
         }
@@ -1246,7 +1247,8 @@ mod tests {
     use super::{
         BackgroundTaskCompletion, BackgroundTaskInputTracker,
         build_background_task_completion_prompt, is_terminal_task_status, markdown_code_fence_for,
-        should_arm_wake_for_status, should_defer_persistent_restart_for_state, terminal_text,
+        should_arm_wake_for_status, should_defer_persistent_restart_for_state,
+        should_inject_background_wake, terminal_text,
     };
     use claudette::agent::{
         AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, UserContentBlock,
@@ -1281,10 +1283,36 @@ mod tests {
 
     #[test]
     fn persistent_restart_is_deferred_only_while_background_tasks_are_owned() {
-        assert!(should_defer_persistent_restart_for_state(true, true));
-        assert!(!should_defer_persistent_restart_for_state(true, false));
-        assert!(!should_defer_persistent_restart_for_state(false, true));
-        assert!(!should_defer_persistent_restart_for_state(false, false));
+        assert!(should_defer_persistent_restart_for_state(true, true, false));
+        assert!(!should_defer_persistent_restart_for_state(
+            true, false, false
+        ));
+        assert!(!should_defer_persistent_restart_for_state(
+            false, true, false
+        ));
+        assert!(!should_defer_persistent_restart_for_state(
+            false, false, false
+        ));
+    }
+
+    #[test]
+    fn persistent_restart_is_deferred_during_a_cli_started_turn() {
+        assert!(should_defer_persistent_restart_for_state(true, false, true));
+        assert!(!should_defer_persistent_restart_for_state(
+            false, false, true
+        ));
+    }
+
+    #[test]
+    fn wake_injects_only_when_the_cli_did_not_answer_on_its_own() {
+        // Old CLI: no turn started since the wake armed, and idle.
+        assert!(should_inject_background_wake(2, 2, false));
+        // The CLI started its own turn for the notification (finished or not).
+        assert!(!should_inject_background_wake(2, 3, false));
+        assert!(!should_inject_background_wake(2, 3, true));
+        // A turn is running (e.g. a local send): the CLI will see the
+        // notification in it.
+        assert!(!should_inject_background_wake(2, 2, true));
     }
 
     #[test]

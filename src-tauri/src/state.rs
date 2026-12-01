@@ -163,6 +163,10 @@ pub struct AgentSessionState {
     pub claude_remote_control: ClaudeRemoteControlStatus,
     /// PID whose stdout stream is currently monitored for remote-origin turns.
     pub claude_remote_control_monitor_pid: Option<u32>,
+    /// PID whose CLI-started (unsolicited) turns are claimed by the listener
+    /// in `commands::chat::unsolicited_turns`. Compared against the current
+    /// process PID, so a respawn needs no reset.
+    pub unsolicited_turn_listener_pid: Option<u32>,
     /// User-message UUIDs Claudette wrote to the persistent CLI over stdin.
     /// When `--replay-user-messages` is active, the Remote Control monitor
     /// receives those prompts back from stdout and must not classify them as

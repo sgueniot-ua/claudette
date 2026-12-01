@@ -9,7 +9,7 @@ use claudette::agent::background::{
 use claudette::agent::{
     self, AgentEvent, AgentSession, AgentSettings, ClaudeCodeHarness, CodexAppServerOptions,
     CodexAppServerSession, CodexPermissionLevel, ControlRequestInner, FileAttachment,
-    InnerStreamEvent, PersistentSessionStart, StartContentBlock, StreamEvent,
+    InnerStreamEvent, PersistentSessionStart, StartContentBlock, StreamEvent, TurnDispatch,
     is_codex_approval_tool_name, normalize_codex_reasoning_effort,
 };
 use claudette::agent_backend::AgentBackendRuntimeHarness;
@@ -43,8 +43,9 @@ mod background_tasks;
 mod team_agents;
 mod turn_bridge;
 
+pub(super) use self::background_tasks::apply_task_notification_status;
 use self::background_tasks::{
-    BackgroundTaskInputTracker, append_agent_bash_output, apply_task_notification_status,
+    BackgroundTaskInputTracker, append_agent_bash_output,
     arm_background_task_from_system_notification, emit_agent_background_task_event,
     get_or_create_agent_shell_terminal_tab, is_final_terminal_task_status,
     mirror_background_task_output, schedule_background_task_wake, should_defer_persistent_restart,
@@ -52,7 +53,7 @@ use self::background_tasks::{
 };
 use self::team_agents::TeamAgentInputTracker;
 pub(super) use self::team_agents::team_agent_session_tabs_enabled;
-use self::turn_bridge::{TurnBridgeCtx, run_turn_bridge};
+pub(super) use self::turn_bridge::{TurnBridgeCtx, run_turn_bridge};
 
 fn remote_control_should_survive_local_respawn(status: &ClaudeRemoteControlStatus) -> bool {
     matches!(
@@ -1244,6 +1245,7 @@ pub async fn send_chat_message(
                 persistent_session: None,
                 claude_remote_control: crate::state::ClaudeRemoteControlStatus::disabled(),
                 claude_remote_control_monitor_pid: None,
+                unsolicited_turn_listener_pid: None,
                 local_user_message_uuids: Default::default(),
                 mcp_config_dirty: false,
                 session_plan_mode: false,
@@ -1277,6 +1279,7 @@ pub async fn send_chat_message(
             persistent_session: None,
             claude_remote_control: crate::state::ClaudeRemoteControlStatus::disabled(),
             claude_remote_control_monitor_pid: None,
+            unsolicited_turn_listener_pid: None,
             local_user_message_uuids: Default::default(),
             mcp_config_dirty: false,
             session_plan_mode: false,
@@ -2026,16 +2029,29 @@ pub async fn send_chat_message(
         // for a remote-origin turn.
         let reuse_pid = ps.pid();
         let local_user_message_uuid = uuid::Uuid::new_v4().to_string();
+        let may_fold_into_cli_turn =
+            super::unsolicited_turns::listener_owns_unsolicited_turns(session, reuse_pid);
         session.active_pid = Some(reuse_pid);
         session.remember_local_user_message_uuid(local_user_message_uuid.clone());
         let turn_result = if is_native_compact {
-            ps.start_compact().await
+            ps.start_compact().await.map(TurnDispatch::Started)
+        } else if may_fold_into_cli_turn {
+            ps.send_turn_or_fold(&prompt, &image_attachments, &local_user_message_uuid)
+                .await
         } else {
             ps.send_turn_with_uuid(&prompt, &image_attachments, &local_user_message_uuid)
                 .await
+                .map(TurnDispatch::Started)
         };
         match turn_result {
-            Ok(handle) => handle,
+            Ok(TurnDispatch::Started(handle)) => handle,
+            Ok(TurnDispatch::Folded) => {
+                // Folded into a turn the CLI started on its own, like a steer:
+                // the user row is persisted and the unsolicited-turn listener's
+                // bridge owns the stream (and clears `active_pid` at its result).
+                session.turn_count = session.turn_count.saturating_sub(1);
+                return Ok(());
+            }
             Err(e) => {
                 // Persistent session died — drop lock before async spawn to
                 // avoid blocking other workspaces during process startup.
@@ -2411,6 +2427,17 @@ pub async fn send_chat_message(
     }
     drop(agents);
 
+    if let Some(ps) = ps_for_remote_control_reenable.clone() {
+        super::unsolicited_turns::ensure_unsolicited_turn_listener(
+            app.clone(),
+            state.db_path.clone(),
+            workspace_id.clone(),
+            chat_session_id.clone(),
+            ps,
+        )
+        .await;
+    }
+
     // Capture rename context before the bridge spawn.
     let has_repo = repo.is_some();
     let rename_old_branch = ws.branch_name.clone();
@@ -2592,6 +2619,7 @@ mod tests {
             persistent_session: None,
             claude_remote_control: ClaudeRemoteControlStatus::disabled(),
             claude_remote_control_monitor_pid: None,
+            unsolicited_turn_listener_pid: None,
             local_user_message_uuids: Default::default(),
             mcp_config_dirty: false,
             session_plan_mode: false,

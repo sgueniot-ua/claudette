@@ -7,6 +7,7 @@ mod naming;
 pub mod remote_control;
 pub mod send;
 pub mod session;
+pub(crate) mod unsolicited_turns;
 
 use std::sync::Arc;
 
