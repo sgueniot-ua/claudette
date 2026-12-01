@@ -47,3 +47,22 @@ export async function onPermissionPrompt(
     },
   );
 }
+
+export interface PermissionCancelledPayload {
+  workspace_id: string;
+  chat_session_id: string;
+  tool_use_id: string;
+}
+
+export async function onPermissionCancelled(
+  connectionId: string,
+  handler: (payload: PermissionCancelledPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ForwardedEvent<PermissionCancelledPayload>>(
+    "agent-permission-cancelled",
+    (event) => {
+      if (event.payload.connection_id !== connectionId) return;
+      handler(event.payload.payload);
+    },
+  );
+}

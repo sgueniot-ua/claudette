@@ -312,6 +312,28 @@ export interface AgentPermissionPromptPayload {
   input: unknown;
 }
 
+/** Payload of the `agent-permission-cancelled` event. */
+export interface AgentPermissionCancelledPayload {
+  workspace_id?: string;
+  chat_session_id: string;
+  tool_use_id: string;
+}
+
+/**
+ * Drop the card of a prompt the backend discarded (the agent cancelled the
+ * MCP tool call that raised it). A newer prompt on the same session is kept.
+ */
+export function applyAgentPermissionCancelled(
+  payload: AgentPermissionCancelledPayload,
+): void {
+  const { clearAgentQuestion, clearPlanApproval, clearAgentApproval } =
+    useAppStore.getState();
+  const { chat_session_id: sessionId, tool_use_id: toolUseId } = payload;
+  clearAgentQuestion(sessionId, toolUseId);
+  clearPlanApproval(sessionId, toolUseId);
+  clearAgentApproval(sessionId, toolUseId);
+}
+
 /**
  * Show the approval card for a CLI `can_use_tool` request. Driven by the
  * live `agent-permission-prompt` event, and by session snapshots that
@@ -1339,6 +1361,23 @@ export function useAgentStream() {
       unlisten.then((fn) => fn());
     };
   }, [deltaBuffer]);
+
+  // Listen for `agent-permission-cancelled` — the backend discarded a prompt
+  // whose MCP tool call the agent cancelled, so its card must go away.
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<AgentPermissionCancelledPayload>(
+      "agent-permission-cancelled",
+      (event) => {
+        if (!active) return;
+        applyAgentPermissionCancelled(event.payload);
+      },
+    );
+    return () => {
+      active = false;
+      unlisten.then((fn) => fn());
+    };
+  }, []);
 
   // Listen for checkpoint-created events from the backend.
   const addCheckpoint = useAppStore((s) => s.addCheckpoint);

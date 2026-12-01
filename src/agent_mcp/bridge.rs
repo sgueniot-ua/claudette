@@ -199,6 +199,16 @@ async fn run_listener<S: Sink>(
     }
 }
 
+/// Resolves when the peer closes (or breaks) the connection. Bytes arriving
+/// instead are left unconsumed in the reader's buffer for the next request,
+/// and the watch stops (otherwise `fill_buf` would spin on the buffered data).
+async fn peer_closed(reader: &mut BufReader<&Stream>) {
+    match reader.fill_buf().await {
+        Ok(buf) if !buf.is_empty() => std::future::pending().await,
+        _ => {}
+    }
+}
+
 async fn handle_connection<S: Sink>(
     conn: Stream,
     expected_token: String,
@@ -218,7 +228,16 @@ async fn handle_connection<S: Sink>(
         let response = match serde_json::from_str::<BridgeRequest>(line.trim()) {
             Err(e) => BridgeResponse::err(format!("bad request: {e}")),
             Ok(req) if req.token != expected_token => BridgeResponse::err("unauthorized"),
-            Ok(req) => sink.handle(req.payload).await,
+            Ok(req) => {
+                // The sink may block for a long time (interactive prompts).
+                // If the client goes away meanwhile (it aborted the call),
+                // drop the sink future so it can clean up after itself.
+                let mut pending = std::pin::pin!(sink.handle(req.payload));
+                tokio::select! {
+                    resp = &mut pending => resp,
+                    () = peer_closed(&mut reader) => return Ok(()),
+                }
+            }
         };
 
         let mut bytes = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
@@ -321,5 +340,66 @@ mod tests {
         assert!(!resp.ok);
         assert_eq!(resp.error.as_deref(), Some("unauthorized"));
         assert_eq!(sink.count.load(Ordering::SeqCst), 0);
+    }
+
+    struct PendingSink {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Sink for PendingSink {
+        fn handle(
+            &self,
+            _payload: BridgePayload,
+        ) -> Pin<Box<dyn Future<Output = BridgeResponse> + Send + '_>> {
+            let flag = DropFlag(Arc::clone(&self.dropped));
+            Box::pin(async move {
+                let _flag = flag;
+                std::future::pending::<BridgeResponse>().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sink_future_dropped_when_peer_closes_mid_call() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = McpBridgeSession::start(Arc::new(PendingSink {
+            dropped: Arc::clone(&dropped),
+        }))
+        .await
+        .unwrap();
+        let handle = session.handle().clone();
+
+        let req = BridgeRequest {
+            token: handle.token.clone(),
+            payload: BridgePayload::CronList,
+        };
+        let conn = Stream::connect(name_for(&handle.socket_addr).unwrap())
+            .await
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&req).unwrap();
+        bytes.push(b'\n');
+        (&conn).write_all(&bytes).await.unwrap();
+        (&conn).flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "call should still be pending"
+        );
+        drop(conn);
+
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("sink future was not dropped after the peer closed");
     }
 }

@@ -8,6 +8,7 @@ import {
 } from "../services/rpc";
 import {
   onAgentStream,
+  onPermissionCancelled,
   onPermissionPrompt,
   type AgentStreamPayload,
   type PermissionPromptPayload,
@@ -86,6 +87,7 @@ export function ChatScreen({ connection, workspace, session, onBack }: Props) {
   useEffect(() => {
     let unlistenStream: (() => void) | null = null;
     let unlistenPrompt: (() => void) | null = null;
+    let unlistenCancelled: (() => void) | null = null;
     void (async () => {
       unlistenStream = await onAgentStream(connection.id, (payload) => {
         if (payload.session_id !== session.id) return;
@@ -102,10 +104,17 @@ export function ChatScreen({ connection, workspace, session, onBack }: Props) {
           return [...prev, payload];
         });
       });
+      unlistenCancelled = await onPermissionCancelled(connection.id, (payload) => {
+        if (payload.chat_session_id !== session.id) return;
+        setPendingQueue((prev) =>
+          prev.filter((p) => p.tool_use_id !== payload.tool_use_id),
+        );
+      });
     })();
     return () => {
       if (unlistenStream) unlistenStream();
       if (unlistenPrompt) unlistenPrompt();
+      if (unlistenCancelled) unlistenCancelled();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection.id, session.id]);

@@ -6,8 +6,13 @@
 //!
 //! Wire format: line-delimited JSON-RPC 2.0 (one request per line on stdin,
 //! one response per line on stdout). Notifications (no `id`) get no reply.
+//! `tools/call` requests are handled concurrently, so responses can come back
+//! out of request order; a `notifications/cancelled` aborts the matching
+//! in-flight call (see [`serve`]).
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use interprocess::local_socket::tokio::{Stream, prelude::*};
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Name};
@@ -20,6 +25,8 @@ const _UNUSED_ON_UNIX: Option<GenericNamespaced> = None;
 const _UNUSED_ON_WINDOWS: Option<GenericFilePath> = None;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::agent_mcp::protocol::{
     BridgePayload, BridgeRequest, BridgeResponse, JsonRpcRequest, JsonRpcResponse,
@@ -74,8 +81,16 @@ pub async fn run_stdio() -> io::Result<()> {
 
 /// Generic server loop, parameterised over the IO so we can unit-test it
 /// against in-memory pipes.
+///
+/// `tools/call` requests run concurrently, each on its own task: an
+/// interactive tool (`ask_user`, `request_review`) can block for as long as
+/// the user takes to answer, and must not stop later requests from being read
+/// or answered. A `notifications/cancelled` for an in-flight call aborts its
+/// task (dropping its bridge connection, which tells the parent to discard
+/// the pending prompt) and no response is written for it. On stdin EOF the
+/// loop stops reading, drains the calls still in flight, then returns.
 pub async fn serve<R, W>(
-    mut reader: R,
+    reader: R,
     writer: &mut W,
     socket_addr: &str,
     token: &str,
@@ -85,25 +100,73 @@ where
     R: AsyncBufReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let mut line = String::new();
+    let socket_addr: Arc<str> = socket_addr.into();
+    let token: Arc<str> = token.into();
+    // `next_line` is cancel-safe, unlike `read_line`, so it can sit in `select!`.
+    let mut lines = reader.lines();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, JsonRpcResponse)>();
+    // Dropping the set aborts any call still running (e.g. on a write error).
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut in_flight: HashMap<String, AbortHandle> = HashMap::new();
+    let mut stdin_open = true;
+
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        if !stdin_open && in_flight.is_empty() {
             return Ok(());
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Err(e) => Some(JsonRpcResponse::error(
-                Value::Null,
-                error_codes::PARSE_ERROR,
-                format!("parse error: {e}"),
-            )),
-            Ok(req) => handle_request(req, socket_addr, token, interaction_enabled).await,
+        let response = tokio::select! {
+            line = lines.next_line(), if stdin_open => {
+                let Some(line) = line? else {
+                    stdin_open = false;
+                    continue;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                    Err(e) => Some(JsonRpcResponse::error(
+                        Value::Null,
+                        error_codes::PARSE_ERROR,
+                        format!("parse error: {e}"),
+                    )),
+                    Ok(req) if req.method == "notifications/cancelled" => {
+                        let request_id = req.params.as_ref().and_then(|p| p.get("requestId"));
+                        if let Some(handle) = request_id.and_then(|id| in_flight.remove(&id.to_string())) {
+                            handle.abort();
+                        }
+                        None
+                    }
+                    Ok(JsonRpcRequest { id: Some(id), method, params, .. })
+                        if method == "tools/call" =>
+                    {
+                        let key = id.to_string();
+                        let (tx, socket_addr, token) =
+                            (tx.clone(), Arc::clone(&socket_addr), Arc::clone(&token));
+                        let call_key = key.clone();
+                        let handle = tasks.spawn(async move {
+                            let resp = handle_tools_call(
+                                id,
+                                params,
+                                &socket_addr,
+                                &token,
+                                interaction_enabled,
+                            )
+                            .await;
+                            let _ = tx.send((call_key, resp));
+                        });
+                        in_flight.insert(key, handle);
+                        None
+                    }
+                    Ok(req) => handle_request(req, &socket_addr, &token, interaction_enabled).await,
+                }
+            }
+            Some((key, resp)) = rx.recv() => {
+                while tasks.try_join_next().is_some() {}
+                // Not in `in_flight` any more means it was cancelled after
+                // finishing but before we got here: the spec wants no reply.
+                in_flight.remove(&key).map(|_| resp)
+            }
         };
 
         if let Some(resp) = response {
@@ -1122,5 +1185,159 @@ mod tests {
         let text = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("unauthorized"), "got: {text}");
         assert_eq!(sink.count.load(Ordering::SeqCst), 0);
+    }
+
+    // --- concurrency + cancellation ---
+
+    /// Sets the flag when dropped; lets a test observe that a sink future was
+    /// cancelled rather than completed.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Never answers a `SendAttachment` captioned "block"; answers the rest.
+    struct BlockingSink {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Sink for BlockingSink {
+        fn handle(
+            &self,
+            payload: BridgePayload,
+        ) -> Pin<Box<dyn Future<Output = BridgeResponse> + Send + '_>> {
+            let blocks = matches!(
+                &payload,
+                BridgePayload::SendAttachment { caption: Some(c), .. } if c == "block"
+            );
+            let flag = blocks.then(|| DropFlag(Arc::clone(&self.dropped)));
+            Box::pin(async move {
+                if blocks {
+                    let _flag = flag;
+                    std::future::pending::<()>().await;
+                }
+                BridgeResponse::ok("att-quick")
+            })
+        }
+    }
+
+    fn send_call(id: Value, caption: &str) -> String {
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": SEND_TO_USER_TOOL_NAME, "arguments": {
+                    "file_path": "/tmp/x.png", "media_type": "image/png", "caption": caption
+                }}
+            })
+        )
+    }
+
+    /// Starts `serve` on in-memory pipes and keeps stdin open.
+    struct LiveServe {
+        stdin: tokio::io::DuplexStream,
+        stdout: BufReader<tokio::io::DuplexStream>,
+        task: tokio::task::JoinHandle<io::Result<()>>,
+    }
+
+    impl LiveServe {
+        fn start(handle: &crate::agent_mcp::bridge::BridgeHandle) -> Self {
+            let (stdin, server_in) = duplex(64 * 1024);
+            let (mut server_out, stdout) = duplex(64 * 1024);
+            let (addr, token) = (handle.socket_addr.clone(), handle.token.clone());
+            let task = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_in);
+                super::serve(&mut reader, &mut server_out, &addr, &token, true).await
+            });
+            Self {
+                stdin,
+                stdout: BufReader::new(stdout),
+                task,
+            }
+        }
+
+        async fn send(&mut self, line: &str) {
+            self.stdin.write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn next_response(&mut self) -> Value {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.stdout.read_line(&mut line),
+            )
+            .await
+            .expect("timed out waiting for a response")
+            .unwrap();
+            serde_json::from_str(line.trim()).expect("valid json")
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_tool_call_does_not_block_later_requests() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(BlockingSink {
+            dropped: Arc::clone(&dropped),
+        });
+        let session = McpBridgeSession::start(sink).await.unwrap();
+        let mut srv = LiveServe::start(session.handle());
+
+        srv.send(&send_call(json!(1), "block")).await;
+        srv.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            .await;
+        let r = srv.next_response().await;
+        assert_eq!(r["id"], 2);
+        assert!(r["result"]["tools"].is_array());
+
+        srv.send(&send_call(json!("two"), "quick")).await;
+        let r = srv.next_response().await;
+        assert_eq!(r["id"], "two");
+        assert_eq!(r["result"]["isError"], false);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "first call must still be pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_aborts_call_without_response() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(BlockingSink {
+            dropped: Arc::clone(&dropped),
+        });
+        let session = McpBridgeSession::start(sink).await.unwrap();
+        let mut srv = LiveServe::start(session.handle());
+
+        srv.send(&send_call(json!(1), "block")).await;
+        // Let the call reach the sink before cancelling it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        srv.send(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+        )
+        .await;
+        // The aborted call drops its bridge connection; the bridge then drops the sink future.
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "sink future should be dropped"
+        );
+
+        // Unknown / finished ids are ignored.
+        srv.send(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}\n",
+        )
+        .await;
+        srv.stdin.shutdown().await.unwrap();
+        let mut rest = String::new();
+        srv.stdout.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "", "a cancelled call gets no response");
+        srv.task.await.unwrap().unwrap();
     }
 }

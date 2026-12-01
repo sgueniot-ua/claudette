@@ -330,6 +330,11 @@ async fn block_on_interactive(
         );
     }
 
+    // From here on the prompt is visible state. If this future is dropped
+    // before the user answers (the agent's call was cancelled and the bridge
+    // dropped us), the guard tears the prompt down again.
+    let mut guard = PendingPromptGuard::new(app, workspace_id, chat_session_id, &tool_use_id);
+
     // Register the reply channel *after* the pending control exists but
     // *before* the frontend can see the prompt — so the user can't answer
     // before there's a sender to route to.
@@ -371,6 +376,7 @@ async fn block_on_interactive(
     // they take). A dropped sender (session torn down) lands in the Err arm.
     match rx.await {
         Ok(answer) => {
+            guard.disarm();
             tracing::info!(
                 target: "claudette::agent_mcp",
                 mcp_tool = %mcp_tool,
@@ -383,13 +389,8 @@ async fn block_on_interactive(
             // The reply channel was dropped (stop / reset / migrate). Clear any
             // lingering pending entry so the card doesn't stick around, then
             // tell the agent the interaction was abandoned.
-            let mut agents = state.agents.write().await;
-            if let Some(session) = agents.get_mut(chat_session_id) {
-                session.pending_permissions.remove(&tool_use_id);
-                if session.pending_permissions.is_empty() {
-                    session.reset_attention();
-                }
-            }
+            guard.disarm();
+            discard_pending_prompt(app, workspace_id, chat_session_id, &tool_use_id).await;
             tracing::info!(
                 target: "claudette::agent_mcp",
                 mcp_tool = %mcp_tool,
@@ -400,6 +401,94 @@ async fn block_on_interactive(
                 "the interaction was cancelled (the session was stopped or reset)".to_string(),
             ))
         }
+    }
+}
+
+/// Payload of `agent-permission-cancelled`: tells the UI (and paired clients)
+/// to drop the card for a prompt that will never be answered.
+fn permission_cancelled_payload(
+    workspace_id: &str,
+    chat_session_id: &str,
+    tool_use_id: &str,
+) -> Value {
+    serde_json::json!({
+        "workspace_id": workspace_id,
+        "chat_session_id": chat_session_id,
+        "tool_use_id": tool_use_id,
+    })
+}
+
+/// Undo what `block_on_interactive` registered for an interactive prompt that
+/// will never be answered: the pending entry (and the attention flag when it
+/// was the last one), the MCP reply sender, and the UI card.
+async fn discard_pending_prompt(
+    app: &AppHandle,
+    workspace_id: &str,
+    chat_session_id: &str,
+    tool_use_id: &str,
+) {
+    let state = app.state::<AppState>();
+    {
+        let mut agents = state.agents.write().await;
+        if let Some(session) = agents.get_mut(chat_session_id) {
+            session.pending_permissions.remove(tool_use_id);
+            if session.pending_permissions.is_empty() {
+                session.reset_attention();
+            }
+        }
+    }
+    let _ = state.take_mcp_reply(tool_use_id).await;
+    let _ = app.emit(
+        "agent-permission-cancelled",
+        permission_cancelled_payload(workspace_id, chat_session_id, tool_use_id),
+    );
+}
+
+/// Drop guard for a registered interactive prompt. Armed once the prompt is in
+/// `pending_permissions`; if dropped while still armed (the awaiting future was
+/// cancelled) it spawns [`discard_pending_prompt`], since cleanup needs async
+/// locks that `Drop` can't await.
+struct PendingPromptGuard {
+    app: AppHandle,
+    workspace_id: String,
+    chat_session_id: String,
+    tool_use_id: String,
+    armed: bool,
+}
+
+impl PendingPromptGuard {
+    fn new(app: &AppHandle, workspace_id: &str, chat_session_id: &str, tool_use_id: &str) -> Self {
+        Self {
+            app: app.clone(),
+            workspace_id: workspace_id.to_string(),
+            chat_session_id: chat_session_id.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingPromptGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let app = self.app.clone();
+        let workspace_id = std::mem::take(&mut self.workspace_id);
+        let chat_session_id = std::mem::take(&mut self.chat_session_id);
+        let tool_use_id = std::mem::take(&mut self.tool_use_id);
+        tracing::info!(
+            target: "claudette::agent_mcp",
+            tool_use_id = %tool_use_id,
+            "MCP interactive prompt abandoned by the agent (call cancelled)"
+        );
+        tauri::async_runtime::spawn(async move {
+            discard_pending_prompt(&app, &workspace_id, &chat_session_id, &tool_use_id).await;
+        });
     }
 }
 
@@ -907,4 +996,17 @@ fn persist_row(db_path: &Path, row: &Attachment) -> Result<(), String> {
     let db = Database::open(db_path).map_err(|e| format!("open: {e}"))?;
     db.insert_attachment(row)
         .map_err(|e| format!("insert: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_payload_carries_routing_ids() {
+        let payload = permission_cancelled_payload("ws", "sess", "tu");
+        assert_eq!(payload["workspace_id"], "ws");
+        assert_eq!(payload["chat_session_id"], "sess");
+        assert_eq!(payload["tool_use_id"], "tu");
+    }
 }

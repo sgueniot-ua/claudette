@@ -26,6 +26,7 @@ use crate::state::AppState;
 const FORWARDED_EVENTS: &[&str] = &[
     "agent-stream",
     "agent-permission-prompt",
+    "agent-permission-cancelled",
     "agent-background-task",
     "agent-task-output",
     "agent-attachment-created",
