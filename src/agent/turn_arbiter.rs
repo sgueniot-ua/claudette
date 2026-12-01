@@ -109,8 +109,8 @@ impl TurnArbiter {
 
     /// Feed one event, in stream order, before it is broadcast.
     ///
-    /// `top_level` is only consulted for `system/init`: it must be false when
-    /// the raw line carries a non-null `parent_tool_use_id`.
+    /// `top_level` is only consulted for `system/init` and `result`: it must be
+    /// false when the raw line carries a non-null `parent_tool_use_id`.
     pub fn observe(&mut self, event: &AgentEvent, top_level: bool) -> Option<TurnStart> {
         let event = match event {
             AgentEvent::ProcessExited(_) => {
@@ -172,6 +172,12 @@ impl TurnArbiter {
                     // remove it earlier). Later ones belong to the next turn.
                     let cutoff = self.turn_start_seq;
                     self.pending_local.retain(|pending| pending.seq >= cutoff);
+                } else if top_level && !self.pending_local.is_empty() {
+                    // The CLI answered a send without opening a turn: its
+                    // receiver took this `result` and finished. Keeping the
+                    // registration would misread the next CLI-started turn
+                    // as local and leave it without a consumer.
+                    self.pending_local.remove(0);
                 }
                 None
             }
@@ -494,14 +500,41 @@ mod tests {
         );
     }
 
-    /// Without an init the arbiter cannot tell which registrations a result
-    /// belongs to; it keeps them (worst case: one later CLI-started turn is
-    /// misread as local, today's behavior) rather than risk two consumers.
+    /// A send the CLI answered without an `init` (its per-turn receiver got
+    /// that `result` and finished) is consumed: the oldest pending send is
+    /// dropped, so the next CLI-started turn is not misread as local and left
+    /// without a consumer.
     #[test]
-    fn result_without_init_keeps_pending_sends() {
+    fn result_without_init_drops_the_oldest_pending_send() {
         let mut arbiter = TurnArbiter::new();
         assert_eq!(arbiter.register_local("u1", true), LocalSend::Started);
         assert_eq!(arbiter.observe(&ev(RESULT), true), None);
+        assert!(matches!(
+            arbiter.observe(&ev(INIT), true),
+            Some(TurnStart::Unsolicited { .. })
+        ));
+    }
+
+    #[test]
+    fn result_without_init_keeps_younger_pending_sends() {
+        let mut arbiter = TurnArbiter::new();
+        assert_eq!(arbiter.register_local("u1", true), LocalSend::Started);
+        assert_eq!(arbiter.register_local("u2", true), LocalSend::Started);
+        assert_eq!(arbiter.observe(&ev(RESULT), true), None);
+        assert_eq!(arbiter.observe(&ev(INIT), true), Some(TurnStart::Local));
+        assert_eq!(arbiter.observe(&ev(&echo("u2")), true), None);
+        assert_eq!(arbiter.observe(&ev(RESULT), true), None);
+        assert!(matches!(
+            arbiter.observe(&ev(INIT), true),
+            Some(TurnStart::Unsolicited { .. })
+        ));
+    }
+
+    #[test]
+    fn subagent_result_without_init_keeps_pending_sends() {
+        let mut arbiter = TurnArbiter::new();
+        assert_eq!(arbiter.register_local("u1", true), LocalSend::Started);
+        assert_eq!(arbiter.observe(&ev(RESULT), false), None);
         assert_eq!(arbiter.observe(&ev(INIT), true), Some(TurnStart::Local));
     }
 

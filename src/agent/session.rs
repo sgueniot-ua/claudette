@@ -585,9 +585,11 @@ impl StdoutRouter {
     fn publish_line(&self, line: &str) {
         match parse_stream_line(line) {
             Ok(event) => {
-                let is_init =
-                    matches!(&event, StreamEvent::System { subtype, .. } if subtype == "init");
-                let top_level = !is_init || !line_has_parent_tool_use_id(line);
+                let probed = matches!(
+                    &event,
+                    StreamEvent::System { subtype, .. } if subtype == "init"
+                ) || matches!(&event, StreamEvent::Result { .. });
+                let top_level = !probed || !line_has_parent_tool_use_id(line);
                 self.publish(AgentEvent::Stream(event), top_level);
             }
             Err(e) => {
