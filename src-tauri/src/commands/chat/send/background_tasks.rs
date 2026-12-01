@@ -441,6 +441,22 @@ fn should_defer_persistent_restart_for_state(
     has_persistent_session && (has_running_background_tasks || cli_started_turn_running)
 }
 
+/// Whether the wake applies the completed task's status itself. The status
+/// has exactly one owner, since each apply emits `agent-background-task`:
+/// - a CLI turn started since the wake armed (with a listener claiming such
+///   turns) got the notification as its trigger, or saw it in-turn: the
+///   listener / that turn's bridge applies it;
+/// - a task no longer tracked had a terminal status applied already (every
+///   terminal apply removes it from `running_background_tasks`).
+fn wake_owns_task_status(
+    cli_turns_claimed: bool,
+    unsolicited_turns_at_arm: u64,
+    unsolicited_turns_now: u64,
+    still_tracked: bool,
+) -> bool {
+    still_tracked && !(cli_turns_claimed && unsolicited_turns_now != unsolicited_turns_at_arm)
+}
+
 /// Whether the wake should inject its fallback prompt once the grace period
 /// after a terminal task notification has elapsed. A CLI that answers task
 /// notifications itself has started a turn since the wake armed (or is in
@@ -1132,25 +1148,52 @@ pub(super) fn schedule_background_task_wake(
             true
         };
 
-        apply_task_notification_status(
-            &app,
-            &db_path,
-            &workspace_id,
-            &chat_session_id,
-            &completion.task_id,
-            completion.tool_use_id.as_deref(),
-            &completion.status,
-            completion.summary.as_deref(),
-            completion.output_file.as_deref(),
-        )
-        .await;
+        let is_completed_task = |key: &String| {
+            *key == completion.task_id || completion.tool_use_id.as_ref() == Some(key)
+        };
+        let still_tracked = {
+            let agents = app_state.agents.read().await;
+            agents.get(&chat_session_id).is_some_and(|session| {
+                session
+                    .running_background_tasks
+                    .iter()
+                    .any(is_completed_task)
+            })
+        };
+        // One owner per status: applying it again would re-emit the task's
+        // `agent-background-task` event.
+        let wake_owns_status = wake_owns_task_status(
+            cli_turns_claimed,
+            unsolicited_turns_at_arm,
+            ps.unsolicited_turns_started(),
+            still_tracked,
+        );
+        if wake_owns_status {
+            apply_task_notification_status(
+                &app,
+                &db_path,
+                &workspace_id,
+                &chat_session_id,
+                &completion.task_id,
+                completion.tool_use_id.as_deref(),
+                &completion.status,
+                completion.summary.as_deref(),
+                completion.output_file.as_deref(),
+            )
+            .await;
+        }
 
         if !inject {
+            // When the listener owns this task's status it may not have
+            // claimed its turn yet: don't re-arm for it.
             let should_rearm = {
                 let mut agents = app_state.agents.write().await;
                 agents.get_mut(&chat_session_id).is_some_and(|session| {
                     session.background_wake_active = false;
-                    !session.running_background_tasks.is_empty()
+                    session
+                        .running_background_tasks
+                        .iter()
+                        .any(|key| wake_owns_status || !is_completed_task(key))
                         && session.persistent_session.is_some()
                 })
             };
@@ -1303,7 +1346,7 @@ mod tests {
         BackgroundTaskCompletion, BackgroundTaskInputTracker,
         build_background_task_completion_prompt, is_terminal_task_status, markdown_code_fence_for,
         should_arm_wake_for_status, should_defer_persistent_restart_for_state,
-        should_inject_background_wake, terminal_text,
+        should_inject_background_wake, terminal_text, wake_owns_task_status,
     };
     use claudette::agent::{
         AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, UserContentBlock,
@@ -1381,6 +1424,21 @@ mod tests {
         assert!(!should_defer_persistent_restart_for_state(
             false, false, true
         ));
+    }
+
+    #[test]
+    fn wake_applies_task_status_only_when_no_one_else_does() {
+        // No CLI turn since arming, task still tracked: the wake owns it.
+        assert!(wake_owns_task_status(true, 2, 2, true));
+        assert!(wake_owns_task_status(false, 2, 2, true));
+        // A CLI turn started since arming: the listener applies it at claim
+        // (it is that turn's trigger, or the turn's bridge saw it in-turn).
+        assert!(!wake_owns_task_status(true, 2, 3, true));
+        // Without a listener nobody else claims CLI turns.
+        assert!(wake_owns_task_status(false, 2, 3, true));
+        // No longer tracked: a terminal status was already applied.
+        assert!(!wake_owns_task_status(true, 2, 2, false));
+        assert!(!wake_owns_task_status(false, 2, 2, false));
     }
 
     #[test]

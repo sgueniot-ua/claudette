@@ -436,14 +436,20 @@ async fn discard_pending_prompt(
     tool_use_id: &str,
 ) {
     let state = app.state::<AppState>();
-    {
+    let attention_cleared = {
         let mut agents = state.agents.write().await;
-        if let Some(session) = agents.get_mut(chat_session_id) {
+        agents.get_mut(chat_session_id).is_some_and(|session| {
             session.pending_permissions.remove(tool_use_id);
+            let cleared = session.pending_permissions.is_empty() && session.needs_attention;
             if session.pending_permissions.is_empty() {
                 session.reset_attention();
             }
-        }
+            cleared
+        })
+    };
+    if attention_cleared {
+        // Like the answer path: the tray shows attention, refresh it.
+        crate::tray::rebuild_tray(app);
     }
     let _ = state.take_mcp_reply(tool_use_id).await;
     let _ = app.emit(
