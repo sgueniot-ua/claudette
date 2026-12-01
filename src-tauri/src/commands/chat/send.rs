@@ -1034,8 +1034,16 @@ pub async fn steer_queued_chat_message(
         );
         return Err(e);
     }
+    // Remember the steer's uuid as local before writing it: if the steer
+    // races the turn's `result`, the CLI answers it in a turn of its own, and
+    // the unsolicited-turn listener must not re-persist its echo as a
+    // remote-origin user row.
+    let steer_uuid = uuid::Uuid::new_v4().to_string();
+    if let Some(session) = state.agents.write().await.get_mut(&chat_session_id) {
+        session.remember_local_user_message_uuid(steer_uuid.clone());
+    }
     if let Err(e) = ps
-        .steer_user_message(&prompt, &prepared_user_send.cli_atts)
+        .steer_user_message(&prompt, &prepared_user_send.cli_atts, &steer_uuid)
         .await
     {
         cleanup_failed_steer_persistence(

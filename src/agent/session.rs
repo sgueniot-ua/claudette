@@ -397,13 +397,22 @@ impl PersistentSession {
     /// Send a user message to the currently active turn without creating a
     /// new per-turn receiver. This is used for mid-turn steering, where the
     /// existing active `TurnHandle` must continue to own stream attribution.
+    ///
+    /// `user_message_uuid` is the uuid the CLI echoes back: callers remember
+    /// it as local so a steer that lands after the turn's `result` (and opens
+    /// a CLI-started turn) is not mistaken for a remote-origin message.
     pub async fn steer_user_message(
         &self,
         prompt: &str,
         attachments: &[FileAttachment],
+        user_message_uuid: &str,
     ) -> Result<(), String> {
-        self.write_user_message(build_steering_stdin_message(prompt, attachments))
-            .await
+        self.write_user_message(build_steering_stdin_message(
+            prompt,
+            attachments,
+            user_message_uuid,
+        ))
+        .await
     }
 
     async fn write_user_message(&self, message: String) -> Result<(), String> {

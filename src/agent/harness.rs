@@ -198,13 +198,20 @@ impl AgentSession {
         }
     }
 
+    /// `user_message_uuid` is only used by Claude Code; see
+    /// [`PersistentSession::steer_user_message`].
     pub async fn steer_user_message(
         &self,
         prompt: &str,
         attachments: &[FileAttachment],
+        user_message_uuid: &str,
     ) -> Result<(), String> {
         match self {
-            Self::ClaudeCode(session) => session.steer_user_message(prompt, attachments).await,
+            Self::ClaudeCode(session) => {
+                session
+                    .steer_user_message(prompt, attachments, user_message_uuid)
+                    .await
+            }
             Self::CodexAppServer(session) => session.steer_turn(prompt, attachments).await,
         }
     }

@@ -336,13 +336,12 @@ pub fn build_stdin_message_with_uuid(
 }
 
 /// Build a stdin SDK user message that should be delivered to the active turn.
-pub fn build_steering_stdin_message(prompt: &str, attachments: &[FileAttachment]) -> String {
-    build_stdin_message_inner(
-        prompt,
-        attachments,
-        Some("next"),
-        &uuid::Uuid::new_v4().to_string(),
-    )
+pub fn build_steering_stdin_message(
+    prompt: &str,
+    attachments: &[FileAttachment],
+    user_message_uuid: &str,
+) -> String {
+    build_stdin_message_inner(prompt, attachments, Some("next"), user_message_uuid)
 }
 
 fn build_stdin_message_inner(
@@ -882,10 +881,14 @@ mod tests {
 
     #[test]
     fn test_build_steering_stdin_message_sets_next_priority() {
-        let msg = build_steering_stdin_message("steer this turn", &[]);
+        let msg = build_steering_stdin_message("steer this turn", &[], "steer-uuid-1");
         let parsed: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(parsed["type"], "user");
         assert_eq!(parsed["priority"], "next");
+        // The caller remembers this uuid as local, so a steer that races the
+        // turn's result and opens a new CLI turn is not re-persisted as a
+        // remote-origin user row.
+        assert_eq!(parsed["uuid"], "steer-uuid-1");
         assert_eq!(parsed["message"]["role"], "user");
         let content = parsed["message"]["content"].as_array().unwrap();
         assert_eq!(content[0]["text"], "steer this turn");
