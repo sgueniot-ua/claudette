@@ -304,6 +304,14 @@ async fn block_on_interactive(
     let tool_use_id = uuid::Uuid::new_v4().to_string();
     let state = app.state::<AppState>();
 
+    // The MCP server serves calls concurrently (e.g. two background subagents
+    // each calling `ask_user`), but the UI holds one such card per session: a
+    // second prompt would replace the first, which then stays pending with no
+    // card. Surface them one at a time; the slot is held until this prompt is
+    // answered or discarded. A call cancelled while waiting drops out here,
+    // before anything is registered.
+    let _slot = state.acquire_mcp_prompt_slot(chat_session_id).await;
+
     // Register the pending control on the session so the existing card renders
     // and the existing CLI responders (`claudette chat answer/approve-plan`)
     // can resolve it too. Bail if the session vanished between turn start and

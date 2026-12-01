@@ -661,6 +661,11 @@ pub struct AppState {
     /// the previous turn's tail cannot flip it idle. See
     /// [`Self::enter_turn_bridge`].
     turn_bridges_in_flight: Mutex<HashMap<String, tokio::sync::watch::Sender<usize>>>,
+    /// One slot per chat session for interactive Claudette MCP prompts
+    /// (`ask_user` / `request_review`). The MCP server serves calls
+    /// concurrently, but the UI shows one such card per session, so prompts
+    /// are surfaced one at a time. See [`Self::acquire_mcp_prompt_slot`].
+    mcp_prompt_slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Marks one turn bridge of a chat session as running until dropped.
@@ -729,6 +734,7 @@ impl AppState {
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             mcp_pending_replies: RwLock::new(HashMap::new()),
             turn_bridges_in_flight: Mutex::new(HashMap::new()),
+            mcp_prompt_slots: Mutex::new(HashMap::new()),
         }
     }
 
@@ -811,6 +817,23 @@ impl AppState {
     /// Remove and return the reply sender for `tool_use_id`, if present.
     pub async fn take_mcp_reply(&self, tool_use_id: &str) -> Option<McpPendingReply> {
         self.mcp_pending_replies.write().await.remove(tool_use_id)
+    }
+
+    /// Wait for the interactive-prompt slot of `chat_session_id` and hold it
+    /// until the returned guard drops. Waiters are served in order; dropping a
+    /// waiting future (the agent cancelled its call) just leaves the queue.
+    pub async fn acquire_mcp_prompt_slot(
+        &self,
+        chat_session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let slot = Arc::clone(
+            self.mcp_prompt_slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(chat_session_id.to_string())
+                .or_default(),
+        );
+        slot.lock_owned().await
     }
 
     fn turn_bridge_counter(&self, chat_session_id: &str) -> tokio::sync::watch::Sender<usize> {
@@ -1026,6 +1049,59 @@ mod create_slot_tests {
         // The bridge handler awaiting `rx` receives it, and the entry is gone.
         assert_eq!(rx.await.unwrap()["verdict"], "approve");
         assert!(!state.is_mcp_pending("tu1").await);
+    }
+
+    #[tokio::test]
+    async fn mcp_prompt_slots_surface_one_prompt_at_a_time_per_session() {
+        let (state, _dir) = test_state();
+        let state = Arc::new(state);
+        let first = state.acquire_mcp_prompt_slot("sess").await;
+        // Another session is independent.
+        let other = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.acquire_mcp_prompt_slot("other"),
+        )
+        .await
+        .expect("another session's slot is free");
+        let second = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _slot = state.acquire_mcp_prompt_slot("sess").await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!second.is_finished(), "second prompt waits for the first");
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("second prompt proceeds once the first is done")
+            .unwrap();
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn cancelled_mcp_prompt_waiter_does_not_block_the_next() {
+        let (state, _dir) = test_state();
+        let state = Arc::new(state);
+        let first = state.acquire_mcp_prompt_slot("sess").await;
+        // A waiter whose MCP call is cancelled before its turn comes.
+        let cancelled = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _slot = state.acquire_mcp_prompt_slot("sess").await;
+                unreachable!("cancelled before acquiring");
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        drop(first);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.acquire_mcp_prompt_slot("sess"),
+        )
+        .await
+        .expect("the slot is free again");
     }
 
     #[tokio::test]
