@@ -58,7 +58,17 @@ pub(crate) async fn run_turn_bridge(
     let mut stderr_lines: Vec<String> = Vec::new();
     let mut notified_via_result = false;
     let mut assistant_auth_failure_seen = false;
+    // Whether the turn ended with its `result` or the process exit. When the
+    // receiver closes without either (broadcast lag dropped the `result`, or
+    // the wake's inactivity guard gave up), the session is released below.
+    let mut saw_turn_end = false;
     while let Some(event) = rx.recv().await {
+        if matches!(
+            &event,
+            AgentEvent::Stream(StreamEvent::Result { .. }) | AgentEvent::ProcessExited(_)
+        ) {
+            saw_turn_end = true;
+        }
         if let AgentEvent::Stderr(line) = &event {
             stderr_lines.push(line.clone());
         }
@@ -834,5 +844,74 @@ pub(crate) async fn run_turn_bridge(
             event,
         };
         let _ = app.emit("agent-stream", &payload);
+    }
+    if !saw_turn_end {
+        release_turn_without_result(&app, &ws_id, &chat_session_id_for_stream, spawned_pid).await;
+    }
+}
+
+/// The turn's receiver closed without a `result` or process exit: clear
+/// `active_pid` if this turn still owns it and send the frontend the `result`
+/// it goes Idle on, so the session does not stay Running.
+async fn release_turn_without_result(
+    app: &AppHandle,
+    ws_id: &str,
+    chat_session_id: &str,
+    spawned_pid: u32,
+) {
+    let released = {
+        let app_state = app.state::<AppState>();
+        let mut agents = app_state.agents.write().await;
+        match agents.get_mut(chat_session_id) {
+            Some(session) if session.active_pid == Some(spawned_pid) => {
+                session.active_pid = None;
+                true
+            }
+            _ => false,
+        }
+    };
+    tracing::warn!(
+        target: "claudette::chat",
+        chat_session_id = %chat_session_id,
+        pid = spawned_pid,
+        released,
+        "turn stream ended without a result"
+    );
+    if !released {
+        // Another turn owns the session now; an Idle signal would end it.
+        return;
+    }
+    crate::tray::rebuild_tray(app);
+    let payload = AgentStreamPayload {
+        workspace_id: ws_id.to_string(),
+        chat_session_id: chat_session_id.to_string(),
+        event: lost_result_event(),
+    };
+    let _ = app.emit("agent-stream", &payload);
+}
+
+/// Stand-in for a `result` the bridge never received.
+fn lost_result_event() -> AgentEvent {
+    AgentEvent::Stream(StreamEvent::Result {
+        subtype: "error_during_execution".to_string(),
+        result: None,
+        total_cost_usd: None,
+        duration_ms: None,
+        usage: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frontend (desktop and mobile) goes Idle on a forwarded `result`;
+    /// the synthetic one sent when a turn's `result` was lost must serialize
+    /// exactly like a real one.
+    #[test]
+    fn lost_result_event_serializes_as_a_stream_result() {
+        let value = serde_json::to_value(lost_result_event()).unwrap();
+        assert_eq!(value["Stream"]["type"], "result");
+        assert_eq!(value["Stream"]["subtype"], "error_during_execution");
     }
 }

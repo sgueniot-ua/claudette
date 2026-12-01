@@ -947,6 +947,42 @@ async fn clone_trusted_background_output_path(
     None
 }
 
+/// A live wake turn streams events often; this long without any is a hang.
+const WAKE_TURN_INACTIVITY_LIMIT: Duration = Duration::from_secs(600);
+
+/// Forward `rx` until it closes, or until it stays silent for `limit`: then
+/// close the returned receiver and set the flag. Closing lets the bridge
+/// release the session (it sees no `result`), so `background_wake_active`
+/// cannot stay stuck behind a wedged CLI.
+fn with_inactivity_timeout(
+    mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    limit: Duration,
+) -> (
+    tokio::sync::mpsc::Receiver<AgentEvent>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (tx, out) = tokio::sync::mpsc::channel(128);
+    let wedged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = wedged.clone();
+    tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(limit, rx.recv()).await {
+                Ok(Some(event)) => {
+                    if tx.send(event).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(_elapsed) => {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+    });
+    (out, wedged)
+}
+
 pub(super) fn schedule_background_task_wake(
     app: AppHandle,
     db_path: std::path::PathBuf,
@@ -1210,6 +1246,10 @@ pub(super) fn schedule_background_task_wake(
         emit_turn_started(&app, &workspace_id, &chat_session_id);
         crate::tray::rebuild_tray(&app);
 
+        // A wedged CLI (no `result`, no exit) would otherwise hold the bridge
+        // and `background_wake_active` forever, rejecting every later wake.
+        let (turn_rx, wedged) =
+            with_inactivity_timeout(handle.event_rx, WAKE_TURN_INACTIVITY_LIMIT);
         if let Some(ctx) = turn_bridge_ctx(
             &app,
             &db_path,
@@ -1218,7 +1258,15 @@ pub(super) fn schedule_background_task_wake(
             handle.pid,
             anchor_id,
         ) {
-            run_turn_bridge(ctx, handle.event_rx).await;
+            run_turn_bridge(ctx, turn_rx).await;
+        }
+        let wake_turn_wedged = wedged.load(std::sync::atomic::Ordering::SeqCst);
+        if wake_turn_wedged {
+            tracing::warn!(
+                target: "claudette::chat",
+                chat_session_id = %chat_session_id,
+                "background wake turn produced no events for 600s; abandoned to avoid a stuck wake"
+            );
         }
 
         let should_retry = {
@@ -1235,7 +1283,9 @@ pub(super) fn schedule_background_task_wake(
         };
         crate::tray::rebuild_tray(&app);
 
-        if should_retry {
+        // Skip the re-arm if the turn wedged: a duplicate wake stacked behind a
+        // possibly-still-live turn would violate the single-turn invariant.
+        if should_retry && !wake_turn_wedged {
             tokio::time::sleep(Duration::from_secs(5)).await;
             schedule_background_task_wake(app, db_path, workspace_id, chat_session_id);
         }
@@ -1255,6 +1305,31 @@ mod tests {
         UserEventMessage, UserMessageContent,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn inactivity_timeout_closes_a_silent_turn_and_flags_it() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (mut out, wedged) =
+            super::with_inactivity_timeout(rx, std::time::Duration::from_millis(50));
+        tx.send(AgentEvent::Stderr("one".into())).await.unwrap();
+        assert!(matches!(out.recv().await, Some(AgentEvent::Stderr(_))));
+        assert!(out.recv().await.is_none());
+        assert!(wedged.load(std::sync::atomic::Ordering::SeqCst));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn inactivity_timeout_passes_a_closed_turn_through_unflagged() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (mut out, wedged) =
+            super::with_inactivity_timeout(rx, std::time::Duration::from_millis(50));
+        tx.send(AgentEvent::Stderr("one".into())).await.unwrap();
+        drop(tx);
+        assert!(matches!(out.recv().await, Some(AgentEvent::Stderr(_))));
+        assert!(out.recv().await.is_none());
+        assert!(!wedged.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[test]
     fn terminal_text_converts_newlines_to_terminal_newlines() {
         assert_eq!(terminal_text("one\ntwo\r\nthree"), "one\r\ntwo\r\nthree");
