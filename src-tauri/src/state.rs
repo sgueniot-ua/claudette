@@ -168,9 +168,9 @@ pub struct AgentSessionState {
     /// process PID, so a respawn needs no reset.
     pub unsolicited_turn_listener_pid: Option<u32>,
     /// User-message UUIDs Claudette wrote to the persistent CLI over stdin.
-    /// When `--replay-user-messages` is active, the Remote Control monitor
-    /// receives those prompts back from stdout and must not classify them as
-    /// remote-origin turns.
+    /// When `--replay-user-messages` is active, the unsolicited-turn listener
+    /// receives those prompts back from stdout and must not anchor a turn on
+    /// them as remote-origin (Remote Control) messages.
     pub local_user_message_uuids: HashSet<String>,
     /// Set when MCP server config changes while a turn is in flight.
     /// The next call to `send_chat_message` tears down the persistent session

@@ -2024,7 +2024,7 @@ pub async fn send_chat_message(
 
     let turn_handle = if let Some(ref ps) = existing_persistent {
         // Reuse existing persistent process — send turn via stdin. Mark the
-        // process busy before writing so the Remote Control monitor does not
+        // process busy before writing so the unsolicited-turn listener does not
         // mistake the CLI's `--replay-user-messages` echo of this local prompt
         // for a remote-origin turn.
         let reuse_pid = ps.pid();

@@ -2,14 +2,9 @@ use std::sync::Arc;
 
 use claudette::agent::{
     AgentEvent, AgentSession, AgentSettings, ClaudeCodeHarness, PersistentSessionStart,
-    StreamEvent, TokenUsage, UserContentBlock, UserEventMessage, UserMessageContent,
+    StreamEvent, UserContentBlock, UserEventMessage, UserMessageContent,
 };
 use claudette::agent_backend::AgentBackendRuntimeHarness;
-use claudette::chat::{
-    BuildAssistantArgs, CheckpointArgs, assistant_usage_fields_from_result,
-    build_assistant_chat_message, create_turn_checkpoint, extract_assistant_text,
-    extract_event_thinking,
-};
 use claudette::db::Database;
 use claudette::env::WorkspaceEnv;
 use claudette::model::{ChatMessage, ChatRole, ChatSession, Workspace};
@@ -20,14 +15,7 @@ use crate::state::{
     AgentSessionState, AppState, ClaudeRemoteControlLifecycle, ClaudeRemoteControlStatus,
 };
 
-use super::{AgentStreamPayload, build_agent_hook_bridge, now_iso, start_bridge_and_inject_mcp};
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteChatTurnStartedPayload<'a> {
-    workspace_id: &'a str,
-    chat_session_id: &'a str,
-}
+use super::{build_agent_hook_bridge, start_bridge_and_inject_mcp};
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,7 +178,6 @@ pub async fn set_claude_remote_control(
                     state.db_path.clone(),
                     workspace_id.clone(),
                     chat_session_id.clone(),
-                    worktree_path,
                     pid,
                     ps,
                 )
@@ -755,16 +742,8 @@ pub(super) fn reenable_remote_control_after_respawn(
                 let status = status_from_control_response(response.response.as_ref());
                 store_remote_control_status(&app, &state, &workspace_id, &chat_session_id, status)
                     .await;
-                ensure_remote_control_monitor(
-                    app,
-                    db_path,
-                    workspace_id,
-                    chat_session_id,
-                    worktree_path,
-                    pid,
-                    ps,
-                )
-                .await;
+                ensure_remote_control_monitor(app, db_path, workspace_id, chat_session_id, pid, ps)
+                    .await;
             }
             Err(err) => {
                 if matches!(
@@ -843,12 +822,14 @@ fn has_empty_bridge_query(raw_url: &str) -> bool {
         .any(|(key, value)| matches!(key.as_ref(), "bridge" | "environment") && value.is_empty())
 }
 
+/// Track Remote Control's bridge state for process `pid` and clear it when the
+/// process exits. Turns relayed from claude.ai start without a local send, so
+/// the unsolicited-turn listener claims them like any CLI-started turn.
 async fn ensure_remote_control_monitor(
     app: AppHandle,
     db_path: std::path::PathBuf,
     workspace_id: String,
     chat_session_id: String,
-    worktree_path: String,
     pid: u32,
     ps: Arc<AgentSession>,
 ) {
@@ -863,15 +844,19 @@ async fn ensure_remote_control_monitor(
         }
         session.claude_remote_control_monitor_pid = Some(pid);
     }
+    // A process spawned by `ensure_persistent_session_for_remote_control` has
+    // had no local send yet, so its listener may not be running.
+    super::unsolicited_turns::ensure_unsolicited_turn_listener(
+        app.clone(),
+        db_path,
+        workspace_id.clone(),
+        chat_session_id.clone(),
+        ps.clone(),
+    )
+    .await;
 
     tokio::spawn(async move {
         let mut rx = ps.subscribe();
-        let mut remote_turn_active = false;
-        let mut remote_user_msg_id: Option<String> = None;
-        let mut last_assistant_msg_id: Option<String> = None;
-        let mut pending_thinking: Option<String> = None;
-        let mut latest_usage: Option<TokenUsage> = None;
-
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -899,312 +884,13 @@ async fn ensure_remote_control_monitor(
 
             if let AgentEvent::ProcessExited(_) = &event {
                 clear_monitor_on_exit(&app, &workspace_id, &chat_session_id, pid).await;
-                if remote_turn_active {
-                    emit_agent_stream(&app, &workspace_id, &chat_session_id, event);
-                }
                 break;
-            }
-
-            if !remote_turn_active {
-                if let AgentEvent::Stream(StreamEvent::User {
-                    uuid: Some(uuid), ..
-                }) = &event
-                {
-                    match take_local_user_message_uuid(&app, &chat_session_id, pid, uuid).await {
-                        LocalUserMessageReplay::Local => continue,
-                        LocalUserMessageReplay::RemoteOrUnknown => {}
-                        LocalUserMessageReplay::Stale => break,
-                    }
-                }
-                match remote_monitor_turn_gate(&app, &chat_session_id, pid).await {
-                    RemoteMonitorTurnGate::Idle => {}
-                    RemoteMonitorTurnGate::Busy => continue,
-                    RemoteMonitorTurnGate::Stale => break,
-                }
-                let AgentEvent::Stream(StreamEvent::User {
-                    message,
-                    is_synthetic: false,
-                    ..
-                }) = &event
-                else {
-                    continue;
-                };
-                let Some(text) = user_visible_text(message) else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let msg = ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    workspace_id: workspace_id.clone(),
-                    chat_session_id: chat_session_id.clone(),
-                    role: ChatRole::User,
-                    content: text,
-                    cost_usd: None,
-                    duration_ms: None,
-                    created_at: now_iso(),
-                    thinking: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_creation_tokens: None,
-                    scheduled_task_id: None,
-                };
-                if let Ok(db) = Database::open(&db_path) {
-                    let _ = db.insert_chat_message(&msg);
-                }
-                {
-                    let app_state = app.state::<AppState>();
-                    let mut agents = app_state.agents.write().await;
-                    if let Some(session) = agents.get_mut(&chat_session_id) {
-                        session.active_pid = Some(pid);
-                        session.turn_count = session.turn_count.saturating_add(1);
-                        session.last_user_msg_id = Some(msg.id.clone());
-                        if let Ok(db) = Database::open(&db_path) {
-                            let _ = db.save_chat_session_state(
-                                &chat_session_id,
-                                &session.session_id,
-                                session.turn_count,
-                            );
-                            let _ = db
-                                .update_agent_session_turn(&session.session_id, session.turn_count);
-                        }
-                    }
-                }
-                let _ = app.emit("chat-message", &msg);
-                let _ = app.emit(
-                    "chat-turn-started",
-                    &RemoteChatTurnStartedPayload {
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                    },
-                );
-                crate::tray::rebuild_tray(&app);
-                remote_turn_active = true;
-                remote_user_msg_id = Some(msg.id);
-            }
-
-            super::send::route_turn_control_request(&app, &workspace_id, &chat_session_id, &event)
-                .await;
-
-            if let AgentEvent::Stream(StreamEvent::Stream {
-                event: claudette::agent::InnerStreamEvent::MessageDelta { usage: Some(u) },
-            }) = &event
-            {
-                latest_usage = Some(u.clone());
-            }
-
-            if let AgentEvent::Stream(StreamEvent::System {
-                subtype,
-                compact_metadata: Some(meta),
-                ..
-            }) = &event
-                && subtype == "compact_boundary"
-                && let Ok(db) = Database::open(&db_path)
-            {
-                let msg = claudette::chat::build_compaction_sentinel(
-                    &workspace_id,
-                    &chat_session_id,
-                    meta,
-                    now_iso(),
-                );
-                let _ = db.insert_chat_message(&msg);
-            }
-
-            if let AgentEvent::Stream(StreamEvent::User {
-                message,
-                is_synthetic: true,
-                ..
-            }) = &event
-                && let UserMessageContent::Text(body) = &message.content
-                && let Ok(db) = Database::open(&db_path)
-            {
-                let msg = ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    workspace_id: workspace_id.clone(),
-                    chat_session_id: chat_session_id.clone(),
-                    role: ChatRole::System,
-                    content: format!("SYNTHETIC_SUMMARY:\n{body}"),
-                    cost_usd: None,
-                    duration_ms: None,
-                    created_at: now_iso(),
-                    thinking: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_creation_tokens: None,
-                    scheduled_task_id: None,
-                };
-                let _ = db.insert_chat_message(&msg);
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
-                let full_text = extract_assistant_text(message);
-                if let Some(t) = extract_event_thinking(message) {
-                    pending_thinking = Some(match pending_thinking.take() {
-                        Some(mut existing) => {
-                            existing.push_str(&t);
-                            existing
-                        }
-                        None => t,
-                    });
-                }
-                if !full_text.trim().is_empty()
-                    && let Ok(db) = Database::open(&db_path)
-                {
-                    let msg = build_assistant_chat_message(BuildAssistantArgs {
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                        content: full_text,
-                        thinking: pending_thinking.take(),
-                        usage: latest_usage.take(),
-                        created_at: now_iso(),
-                    });
-                    let msg_id = msg.id.clone();
-                    if db.insert_chat_message(&msg).is_ok() {
-                        last_assistant_msg_id = Some(msg_id);
-                    }
-                }
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Result {
-                total_cost_usd,
-                duration_ms,
-                usage,
-                ..
-            }) = &event
-            {
-                if let Ok(db) = Database::open(&db_path)
-                    && let Some(ref msg_id) = last_assistant_msg_id
-                {
-                    if let Some(usage) = usage {
-                        let usage = assistant_usage_fields_from_result(usage);
-                        let _ = db.update_chat_message_usage_if_missing(
-                            msg_id,
-                            usage.input_tokens,
-                            usage.output_tokens,
-                            usage.cache_read_input_tokens,
-                            usage.cache_creation_input_tokens,
-                        );
-                    }
-                    if let (Some(cost), Some(dur)) = (total_cost_usd, duration_ms) {
-                        let _ = db.update_chat_message_cost(msg_id, *cost, *dur);
-                    }
-                }
-
-                let anchor_msg_id = last_assistant_msg_id
-                    .as_deref()
-                    .or(remote_user_msg_id.as_deref())
-                    .unwrap_or("");
-                if !anchor_msg_id.is_empty()
-                    && let Some(cp) = create_turn_checkpoint(CheckpointArgs {
-                        db_path: &db_path,
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                        anchor_msg_id,
-                        worktree_path: &worktree_path,
-                        created_at: now_iso(),
-                    })
-                    .await
-                {
-                    let payload = serde_json::json!({
-                        "workspace_id": &workspace_id,
-                        "chat_session_id": &chat_session_id,
-                        "checkpoint": &cp,
-                    });
-                    let _ = app.emit("checkpoint-created", &payload);
-                }
-            }
-
-            let is_done = matches!(&event, AgentEvent::Stream(StreamEvent::Result { .. }));
-            emit_agent_stream(&app, &workspace_id, &chat_session_id, event);
-
-            if is_done {
-                {
-                    let app_state = app.state::<AppState>();
-                    let mut agents = app_state.agents.write().await;
-                    if let Some(session) = agents.get_mut(&chat_session_id)
-                        && session.active_pid == Some(pid)
-                    {
-                        session.active_pid = None;
-                    }
-                }
-                crate::tray::rebuild_tray(&app);
-                remote_turn_active = false;
-                remote_user_msg_id = None;
-                last_assistant_msg_id = None;
-                pending_thinking = None;
-                latest_usage = None;
             }
         }
     });
 }
 
-enum RemoteMonitorTurnGate {
-    Idle,
-    Busy,
-    Stale,
-}
-
-enum LocalUserMessageReplay {
-    Local,
-    RemoteOrUnknown,
-    Stale,
-}
-
-async fn take_local_user_message_uuid(
-    app: &AppHandle,
-    chat_session_id: &str,
-    pid: u32,
-    uuid: &str,
-) -> LocalUserMessageReplay {
-    let app_state = app.state::<AppState>();
-    let mut agents = app_state.agents.write().await;
-    let Some(session) = agents.get_mut(chat_session_id) else {
-        return LocalUserMessageReplay::Stale;
-    };
-    if session.claude_remote_control_monitor_pid != Some(pid)
-        || session
-            .persistent_session
-            .as_ref()
-            .is_none_or(|ps| ps.pid() != pid)
-    {
-        return LocalUserMessageReplay::Stale;
-    }
-    if session.take_local_user_message_uuid(uuid) {
-        LocalUserMessageReplay::Local
-    } else {
-        LocalUserMessageReplay::RemoteOrUnknown
-    }
-}
-
-async fn remote_monitor_turn_gate(
-    app: &AppHandle,
-    chat_session_id: &str,
-    pid: u32,
-) -> RemoteMonitorTurnGate {
-    let app_state = app.state::<AppState>();
-    let agents = app_state.agents.read().await;
-    let Some(session) = agents.get(chat_session_id) else {
-        return RemoteMonitorTurnGate::Stale;
-    };
-    if session.claude_remote_control_monitor_pid != Some(pid)
-        || session
-            .persistent_session
-            .as_ref()
-            .is_none_or(|ps| ps.pid() != pid)
-    {
-        return RemoteMonitorTurnGate::Stale;
-    }
-    if session.active_pid == Some(pid) {
-        RemoteMonitorTurnGate::Busy
-    } else {
-        RemoteMonitorTurnGate::Idle
-    }
-}
-
-fn user_visible_text(message: &UserEventMessage) -> Option<String> {
+pub(super) fn user_visible_text(message: &UserEventMessage) -> Option<String> {
     match &message.content {
         UserMessageContent::Text(text) => Some(text.clone()),
         UserMessageContent::Blocks(blocks) => {
@@ -1219,20 +905,6 @@ fn user_visible_text(message: &UserEventMessage) -> Option<String> {
             (!text.is_empty()).then_some(text)
         }
     }
-}
-
-fn emit_agent_stream(
-    app: &AppHandle,
-    workspace_id: &str,
-    chat_session_id: &str,
-    event: AgentEvent,
-) {
-    let payload = AgentStreamPayload {
-        workspace_id: workspace_id.to_string(),
-        chat_session_id: chat_session_id.to_string(),
-        event,
-    };
-    let _ = app.emit("agent-stream", &payload);
 }
 
 async fn update_status_from_bridge_state(
@@ -1299,7 +971,10 @@ async fn clear_monitor_on_exit(
             .persistent_session
             .as_ref()
             .is_some_and(|ps| ps.pid() == pid);
-        if !owns_monitor && !owns_process {
+        // A turn bridge that saw the same exit may already have cleared both
+        // (and disabled the status) without emitting it; still emit unless a
+        // newer process replaced this one.
+        if !owns_monitor && !owns_process && session.persistent_session.is_some() {
             return;
         }
         if owns_monitor {

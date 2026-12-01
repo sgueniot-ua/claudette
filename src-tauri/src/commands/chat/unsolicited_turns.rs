@@ -1,7 +1,8 @@
-//! Claims the turns the Claude CLI starts on its own — typically after a
-//! background task (Bash, `Agent`, `Workflow`) completes while the chat is
-//! idle — and runs each one through the same bridge as a local turn, so it is
-//! streamed, persisted, checkpointed and notified.
+//! Claims the turns the Claude CLI starts on its own — after a background
+//! task (Bash, `Agent`, `Workflow`) completes while the chat is idle, or when
+//! Claude Remote Control relays a message typed on claude.ai — and runs each
+//! one through the same bridge as a local turn, so it is streamed, persisted,
+//! checkpointed and notified.
 //!
 //! Detection lives in `claudette::agent::turn_arbiter`; this module is the
 //! session-level consumer of `AgentSession::take_unsolicited_turns`.
@@ -12,13 +13,16 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use claudette::agent::{AgentSession, TaskNotificationTrigger, UnsolicitedTurn};
+use claudette::agent::{
+    AgentEvent, AgentSession, StreamEvent, TaskNotificationTrigger, UnsolicitedTurn,
+};
 use claudette::db::Database;
 use claudette::model::{ChatMessage, ChatRole};
 
 use crate::state::{AgentSessionState, AppState};
 
 use super::now_iso;
+use super::remote_control::user_visible_text;
 use super::send::{
     TurnBridgeCtx, apply_task_notification_status, run_turn_bridge, team_agent_session_tabs_enabled,
 };
@@ -43,23 +47,53 @@ struct UnsolicitedTurnStartedPayload<'a> {
 /// Whether CLI-started turns of process `pid` are claimed by this module's
 /// listener (and so may absorb a folded local send).
 pub(crate) fn listener_owns_unsolicited_turns(session: &AgentSessionState, pid: u32) -> bool {
-    listener_owns(
-        session.unsolicited_turn_listener_pid,
-        session.claude_remote_control_monitor_pid,
-        pid,
-    )
+    listener_owns(session.unsolicited_turn_listener_pid, pid)
 }
 
-fn listener_owns(
-    listener_pid: Option<u32>,
-    remote_control_monitor_pid: Option<u32>,
-    pid: u32,
-) -> bool {
-    // TODO(next commit): the Remote Control monitor still claims remote-origin
-    // turns on its own. Until it is generalized onto this listener, leave every
-    // CLI-started turn of a monitored process to today's behavior so the two
-    // never claim the same turn.
-    listener_pid == Some(pid) && remote_control_monitor_pid != Some(pid)
+fn listener_owns(listener_pid: Option<u32>, pid: u32) -> bool {
+    listener_pid == Some(pid)
+}
+
+/// The row that anchors a CLI-started turn.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnsolicitedAnchor {
+    /// A message relayed by Claude Remote Control: persisted as a User row.
+    RemoteUser(String),
+    /// No user message opens the turn: the `TASK_NOTIFICATION:` System row.
+    Marker,
+}
+
+/// Choose the anchor of a CLI-started turn from its first top-level
+/// non-System event. `None` means `event` does not decide (System, stderr):
+/// keep reading.
+///
+/// A replayed, non-synthetic user message with visible text whose uuid is not
+/// one Claudette wrote is a Remote Control message. `take_local_uuid` is only
+/// called for such a candidate and consumes the uuid when it is local.
+pub(crate) fn classify_unsolicited_anchor(
+    event: &AgentEvent,
+    take_local_uuid: impl FnOnce(&str) -> bool,
+) -> Option<UnsolicitedAnchor> {
+    match event {
+        AgentEvent::Stderr(_) | AgentEvent::Stream(StreamEvent::System { .. }) => None,
+        AgentEvent::Stream(StreamEvent::User {
+            message,
+            uuid,
+            is_synthetic: false,
+            ..
+        }) => {
+            let Some(text) = user_visible_text(message).filter(|text| !text.trim().is_empty())
+            else {
+                return Some(UnsolicitedAnchor::Marker);
+            };
+            if uuid.as_deref().is_some_and(take_local_uuid) {
+                Some(UnsolicitedAnchor::Marker)
+            } else {
+                Some(UnsolicitedAnchor::RemoteUser(text))
+            }
+        }
+        _ => Some(UnsolicitedAnchor::Marker),
+    }
 }
 
 /// Start the listener for `ps` unless one already runs for its process.
@@ -108,8 +142,8 @@ async fn claim_unsolicited_turn(
     turn: UnsolicitedTurn,
 ) {
     let UnsolicitedTurn { handle, trigger } = turn;
-    // Drop turns this listener must not claim right away (stale process,
-    // Remote Control monitor) instead of after the release wait.
+    // Drop turns of a stale process right away instead of after the release
+    // wait.
     if !claimable(app, chat_session_id, pid).await {
         return;
     }
@@ -147,13 +181,40 @@ async fn claim_unsolicited_turn(
                 .as_ref()
                 .is_some_and(|id| top_level_tasks.contains(id))
     });
-    persist_turn_anchor(
+    // Remote Control's echo may follow `init` (only verified for local turns),
+    // so the anchor is chosen on the first non-System event. The events read
+    // meanwhile are replayed to the bridge.
+    let mut event_rx = handle.event_rx;
+    let mut buffered = Vec::new();
+    let mut anchor = UnsolicitedAnchor::Marker;
+    while let Some(event) = event_rx.recv().await {
+        let decided = {
+            let app_state = app.state::<AppState>();
+            let mut agents = app_state.agents.write().await;
+            classify_unsolicited_anchor(&event, |uuid| {
+                agents
+                    .get_mut(chat_session_id)
+                    .is_some_and(|session| session.take_local_user_message_uuid(uuid))
+            })
+        };
+        buffered.push(event);
+        if let Some(decided) = decided {
+            anchor = decided;
+            break;
+        }
+    }
+    let (role, content) = match anchor {
+        UnsolicitedAnchor::RemoteUser(text) => (ChatRole::User, text),
+        UnsolicitedAnchor::Marker => (ChatRole::System, marker),
+    };
+    persist_anchor_row(
         app,
         db_path,
         workspace_id,
         chat_session_id,
         anchor_id.clone(),
-        marker,
+        role,
+        content,
     );
     emit_turn_started(app, workspace_id, chat_session_id);
     crate::tray::rebuild_tray(app);
@@ -178,7 +239,28 @@ async fn claim_unsolicited_turn(
         release_active_pid(app, chat_session_id, pid).await;
         return;
     };
-    run_turn_bridge(ctx, handle.event_rx).await;
+    run_turn_bridge(ctx, replay_then_forward(buffered, event_rx)).await;
+}
+
+/// A receiver yielding `buffered`, then everything `rest` yields.
+fn replay_then_forward(
+    buffered: Vec<AgentEvent>,
+    mut rest: tokio::sync::mpsc::Receiver<AgentEvent>,
+) -> tokio::sync::mpsc::Receiver<AgentEvent> {
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    tokio::spawn(async move {
+        for event in buffered {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+        while let Some(event) = rest.recv().await {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 fn can_claim(session: &AgentSessionState, pid: u32) -> bool {
@@ -258,8 +340,8 @@ pub(crate) fn turn_bridge_ctx(
     })
 }
 
-/// Persist the System row that anchors an automatic turn (there is no user
-/// message to anchor it) and push it to the frontend.
+/// Persist the System marker row that anchors an automatic turn with no user
+/// message and push it to the frontend.
 pub(crate) fn persist_turn_anchor(
     app: &AppHandle,
     db_path: &Path,
@@ -268,12 +350,32 @@ pub(crate) fn persist_turn_anchor(
     anchor_id: String,
     marker: String,
 ) {
+    persist_anchor_row(
+        app,
+        db_path,
+        workspace_id,
+        chat_session_id,
+        anchor_id,
+        ChatRole::System,
+        marker,
+    );
+}
+
+fn persist_anchor_row(
+    app: &AppHandle,
+    db_path: &Path,
+    workspace_id: &str,
+    chat_session_id: &str,
+    anchor_id: String,
+    role: ChatRole,
+    content: String,
+) {
     let msg = ChatMessage {
         id: anchor_id,
         workspace_id: workspace_id.to_string(),
         chat_session_id: chat_session_id.to_string(),
-        role: ChatRole::System,
-        content: marker,
+        role,
+        content,
         cost_usd: None,
         duration_ms: None,
         created_at: now_iso(),
@@ -383,11 +485,96 @@ mod tests {
     }
 
     #[test]
-    fn listener_owns_only_its_process_without_remote_control_monitor() {
-        assert!(listener_owns(Some(7), None, 7));
-        assert!(listener_owns(Some(7), Some(3), 7));
-        assert!(!listener_owns(Some(7), Some(7), 7));
-        assert!(!listener_owns(Some(3), None, 7));
-        assert!(!listener_owns(None, None, 7));
+    fn listener_owns_only_its_process() {
+        assert!(listener_owns(Some(7), 7));
+        assert!(!listener_owns(Some(3), 7));
+        assert!(!listener_owns(None, 7));
+    }
+
+    fn ev(line: &str) -> AgentEvent {
+        AgentEvent::Stream(claudette::agent::parse_stream_line(line).expect("fixture parses"))
+    }
+
+    const REMOTE_ECHO: &str = r#"{"type":"user","uuid":"remote-1","isReplay":true,"message":{"role":"user","content":"ping from claude.ai"}}"#;
+
+    #[test]
+    fn anchor_skips_system_events_and_stderr() {
+        let init = ev(r#"{"type":"system","subtype":"init","session_id":"s1"}"#);
+        assert_eq!(classify_unsolicited_anchor(&init, |_| panic!()), None);
+        let stderr = AgentEvent::Stderr("warning".to_string());
+        assert_eq!(classify_unsolicited_anchor(&stderr, |_| panic!()), None);
+    }
+
+    #[test]
+    fn anchor_is_remote_user_row_for_echo_with_unknown_uuid() {
+        let mut asked = None;
+        let anchor = classify_unsolicited_anchor(&ev(REMOTE_ECHO), |uuid| {
+            asked = Some(uuid.to_string());
+            false
+        });
+        assert_eq!(
+            anchor,
+            Some(UnsolicitedAnchor::RemoteUser(
+                "ping from claude.ai".to_string()
+            ))
+        );
+        assert_eq!(asked.as_deref(), Some("remote-1"));
+    }
+
+    #[test]
+    fn anchor_joins_text_blocks_of_remote_echo() {
+        let echo = ev(
+            r#"{"type":"user","uuid":"remote-2","message":{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}}"#,
+        );
+        assert_eq!(
+            classify_unsolicited_anchor(&echo, |_| false),
+            Some(UnsolicitedAnchor::RemoteUser("one\ntwo".to_string()))
+        );
+    }
+
+    #[test]
+    fn anchor_is_marker_for_echo_of_a_local_uuid() {
+        assert_eq!(
+            classify_unsolicited_anchor(&ev(REMOTE_ECHO), |uuid| uuid == "remote-1"),
+            Some(UnsolicitedAnchor::Marker)
+        );
+    }
+
+    #[test]
+    fn anchor_is_marker_without_a_user_message() {
+        let assistant = ev(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The build finished."}]}}"#,
+        );
+        assert_eq!(
+            classify_unsolicited_anchor(&assistant, |_| panic!()),
+            Some(UnsolicitedAnchor::Marker)
+        );
+        assert_eq!(
+            classify_unsolicited_anchor(&AgentEvent::ProcessExited(Some(1)), |_| panic!()),
+            Some(UnsolicitedAnchor::Marker)
+        );
+    }
+
+    #[test]
+    fn anchor_is_marker_for_synthetic_or_textless_user_events() {
+        let synthetic = ev(
+            r#"{"type":"user","uuid":"s-1","isSynthetic":true,"message":{"role":"user","content":"summary"}}"#,
+        );
+        assert_eq!(
+            classify_unsolicited_anchor(&synthetic, |_| panic!()),
+            Some(UnsolicitedAnchor::Marker)
+        );
+        let tool_result = ev(
+            r#"{"type":"user","uuid":"t-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#,
+        );
+        assert_eq!(
+            classify_unsolicited_anchor(&tool_result, |_| panic!()),
+            Some(UnsolicitedAnchor::Marker)
+        );
+        let blank = ev(r#"{"type":"user","uuid":"b-1","message":{"role":"user","content":"  "}}"#);
+        assert_eq!(
+            classify_unsolicited_anchor(&blank, |_| panic!()),
+            Some(UnsolicitedAnchor::Marker)
+        );
     }
 }
